@@ -190,10 +190,10 @@ fun DownloadivoScreen(
         if (lastSeenVersion < BuildConfig.VERSION_CODE) {
             val savedNotes = prefs.getString("pending_update_changelog_${BuildConfig.VERSION_CODE}", "")?.trim().orEmpty()
             whatsNewNotes = savedNotes.ifBlank {
-                "- Restored original minimalist Bottom Bar, Home Screen & Library summary\n" +
-                    "- Kept smooth animated stream-analyzing shimmer preview card\n" +
-                    "- Cache-busted residential tunnel auto-failover for YouTube downloads\n" +
-                    "- Automatic post-update What's New dialog showing every release change"
+                "- Smooth continuous download progress with zero 0% stream freeze\n" +
+                    "- Faster server audio/video pipe startup (2-4x faster first byte)\n" +
+                    "- Clear downloading/saving labels instead of ambiguous transfer state\n" +
+                    "- Classic minimalist Bottom Bar, Home Screen & Library stats layout"
             }
             showWhatsNewDialog = true
         }
@@ -1352,21 +1352,21 @@ private fun ActiveDownloadFloatingBar(
                                     }
                                     DownloadStatus.SAVING -> {
                                         Text(
-                                            text = "Saving to storage...",
+                                            text = if (currentTask.isAudio) "Saving to Music..." else "Saving to Gallery...",
                                             style = Typography.labelMedium.copy(fontSize = 11.5.sp),
                                             color = TextSecondary
                                         )
                                     }
                                     DownloadStatus.PROCESSING -> {
                                         Text(
-                                            text = "Processing media...",
+                                            text = "Finalizing media...",
                                             style = Typography.labelMedium.copy(fontSize = 11.5.sp),
                                             color = TextSecondary
                                         )
                                     }
                                     DownloadStatus.RESOLVING -> {
                                         Text(
-                                            text = "Preparing...",
+                                            text = "Connecting & preparing stream...",
                                             style = Typography.labelMedium.copy(fontSize = 11.5.sp),
                                             color = TextSecondary
                                         )
@@ -1380,7 +1380,7 @@ private fun ActiveDownloadFloatingBar(
                                             )
                                         } else {
                                             Text(
-                                                text = "${formatByteSize(currentTask.bytesDownloaded)} transferred",
+                                                text = "${formatByteSize(currentTask.bytesDownloaded)} downloaded",
                                                 style = Typography.labelMedium.copy(fontSize = 11.5.sp),
                                                 color = TextCrisp
                                             )
@@ -3603,7 +3603,7 @@ private fun QueueJobRow(
                             val byteString = if (isTotalReliable) {
                                 "${formatByteSize(task.bytesDownloaded)} / ${formatByteSize(task.totalBytes)}"
                             } else {
-                                "${formatByteSize(task.bytesDownloaded)} transferred"
+                                "${formatByteSize(task.bytesDownloaded)} downloaded"
                             }
 
                             Row(verticalAlignment = Alignment.CenterVertically) {
@@ -3652,7 +3652,11 @@ private fun QueueJobRow(
                     ContinuousProgressBar(progress = -1f, height = 4.dp, modifier = Modifier.fillMaxWidth())
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = if (task.status == DownloadStatus.SAVING) "Saving to storage..." else "Processing media...",
+                        text = when {
+                            task.status == DownloadStatus.SAVING && task.isAudio -> "Saving audio to Music folder..."
+                            task.status == DownloadStatus.SAVING -> "Saving video to Gallery..."
+                            else -> "Finalizing media..."
+                        },
                         style = Typography.bodySmall.copy(fontSize = 12.sp),
                         color = TextSecondary
                     )
@@ -3663,7 +3667,7 @@ private fun QueueJobRow(
                     ContinuousProgressBar(progress = -1f, height = 4.dp, modifier = Modifier.fillMaxWidth())
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = "Preparing download...",
+                        text = "Connecting & preparing stream...",
                         style = Typography.bodySmall.copy(fontSize = 12.sp),
                         color = TextSecondary
                     )

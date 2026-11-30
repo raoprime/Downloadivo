@@ -448,7 +448,7 @@ class DownloadService : Service() {
         val partFile = File(partDir, "${item.id}.part")
 
         val initialTask = _currentTask.value.takeIf { it.id == item.id }?.copy(
-            status = DownloadStatus.DOWNLOADING
+            status = DownloadStatus.RESOLVING
         ) ?: DownloadTask(
             id = item.id,
             title = if (clipSuffix.isNotBlank()) "$displayTitle ($clipSuffix)" else displayTitle,
@@ -457,7 +457,7 @@ class DownloadService : Service() {
             thumbnail = item.thumbnail,
             duration = item.duration,
             totalBytes = item.expectedBytes,
-            status = DownloadStatus.DOWNLOADING,
+            status = DownloadStatus.RESOLVING,
             isAudio = isAudio,
             startTime = item.startTime,
             endTime = item.endTime
@@ -466,7 +466,7 @@ class DownloadService : Service() {
         com.raoprime.downloadivo.data.DownloadRepository.addTask(initialTask)
         refreshActiveMetrics()
 
-        startForegroundNotification(displayTitle, initialTask.progress, "Connecting...", "")
+        startForegroundNotification(displayTitle, -1, "Preparing stream...", "")
 
         if (item.thumbnail.isNotBlank() && currentThumbnailBitmap == null) {
             scope.launch(Dispatchers.IO) {
@@ -562,7 +562,7 @@ class DownloadService : Service() {
 
                     resolver.openOutputStream(mediaUri)?.use { out ->
                         partFile.inputStream().use { input ->
-                            input.copyTo(out)
+                            input.copyTo(out, 65536)
                         }
                         out.flush()
                     } ?: throw Exception("Could not write to MediaStore")

@@ -779,21 +779,23 @@ object DownloadEngine {
                 }
 
                 val inputStream = body.byteStream()
-                val buffer = ByteArray(64 * 1024)
+                val buffer = ByteArray(16 * 1024)
                 var bytesRead: Int
                 var bytesThisSession = 0L
                 var lastTime = System.currentTimeMillis()
                 var bytesSinceLastTime = 0L
+                var hasEmittedFirstByte = false
 
                 val currentFileLength = destinationFile.length()
-                val isInitialTotalReliable = totalLength > 0L && currentFileLength <= totalLength
-                val initialPercent = if (isInitialTotalReliable) {
-                    ((currentFileLength * 100) / totalLength).toInt().coerceIn(0, 99)
-                } else {
-                    -1
+                if (currentFileLength > 0L) {
+                    val effectiveInitialTotal = if (authoritativeTotal > 0L) authoritativeTotal
+                    else if (totalLength > 0L) maxOf(totalLength, currentFileLength)
+                    else -1L
+                    val initialPercent = if (effectiveInitialTotal > 0L) {
+                        ((currentFileLength * 100) / effectiveInitialTotal).toInt().coerceIn(1, 99)
+                    } else -1
+                    onProgress(initialPercent, "", "", currentFileLength, effectiveInitialTotal)
                 }
-                val initialReportedTotal = if (isInitialTotalReliable) totalLength else -1L
-                onProgress(initialPercent, "", "", currentFileLength, initialReportedTotal)
 
                 while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                     if (isCancelled()) {
@@ -813,26 +815,33 @@ object DownloadEngine {
 
                     val now = System.currentTimeMillis()
                     val timeDiff = now - lastTime
-                    if (timeDiff >= 400) {
+                    if (!hasEmittedFirstByte || timeDiff >= 220) {
+                        hasEmittedFirstByte = true
                         val currentLen = destinationFile.length()
-                        val speedBytesPerSec = (bytesSinceLastTime * 1000.0) / timeDiff
-                        val speedStr = formatSpeed(speedBytesPerSec)
-                        // If total length is unknown, exceeded, or unreliable, show transferred amount without determinate percentage or ETA
-                        val isTotalReliable = totalLength > 0L && currentLen <= totalLength
-                        val percent = if (isTotalReliable) {
-                            ((currentLen * 100) / totalLength).toInt().coerceIn(1, 99)
-                        } else {
-                            -1 // Indeterminate progress when total is unknown or overrun
+                        val elapsedMs = maxOf(timeDiff, 50L)
+                        val speedBytesPerSec = (bytesSinceLastTime * 1000.0) / elapsedMs
+                        val speedStr = if (bytesSinceLastTime > 0L && timeDiff >= 150) formatSpeed(speedBytesPerSec) else ""
+
+                        // Expand dynamic estimate cleanly instead of dropping back to -1% ("transferred")
+                        val dynamicTotal = when {
+                            authoritativeTotal > 0L -> authoritativeTotal
+                            totalLength > 0L && currentLen <= totalLength -> totalLength
+                            totalLength > 0L -> currentLen + 524_288L
+                            else -> -1L
                         }
-                        val etaStr = if (isTotalReliable && speedBytesPerSec > 1024) {
-                            val remainingBytes = totalLength - currentLen
+                        val percent = if (dynamicTotal > 0L) {
+                            ((currentLen * 100) / dynamicTotal).toInt().coerceIn(1, 99)
+                        } else {
+                            -1
+                        }
+                        val etaStr = if (dynamicTotal > 0L && currentLen < dynamicTotal && speedBytesPerSec > 1024) {
+                            val remainingBytes = dynamicTotal - currentLen
                             val secondsLeft = (remainingBytes / speedBytesPerSec).toLong()
                             formatEta(secondsLeft)
                         } else {
                             ""
                         }
-                        val reportedTotal = if (isTotalReliable) totalLength else -1L
-                        onProgress(percent, speedStr, etaStr, currentLen, reportedTotal)
+                        onProgress(percent, speedStr, etaStr, currentLen, dynamicTotal)
                         lastTime = now
                         bytesSinceLastTime = 0L
                     }
