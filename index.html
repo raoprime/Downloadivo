@@ -712,7 +712,7 @@
 
     .done-subtext {
       font-size: 11.5px;
-      color: var(--text-secondary);
+      color: var(--text-subtle);
     }
 
     .done-actions-row {
@@ -1352,15 +1352,17 @@
       if (u.includes('/shorts/')) return { type: 'yt_shorts', label: 'YouTube Shorts', iconKey: 'youtube' };
       if (u.includes('youtube.com') || u.includes('youtu.be')) return { type: 'yt_video', label: 'YouTube Video', iconKey: 'youtube' };
       
-      // Instagram Reels vs Posts vs Profile DP
+      // Instagram Reels vs Share vs Posts vs Profile DP
       if (u.includes('instagram.com/reel')) return { type: 'ig_reel', label: 'Instagram Reel', iconKey: 'instagram' };
+      if (u.includes('instagram.com/share/')) return { type: 'ig_reel', label: 'Instagram Share Link', iconKey: 'instagram' };
       if (u.includes('instagram.com/p/') || u.includes('instagram.com/tv/')) return { type: 'ig_post', label: 'Instagram Media', iconKey: 'instagram' };
       if (u.includes('instagram.com/') || u.startsWith('@')) {
         const m = u.match(/(?:instagram\.com\/)?@?([a-z0-9_\.]+)/);
-        if (m && !['explore', 'reels', 'direct', 'stories', 'accounts'].includes(m[1])) {
+        if (m && !['explore', 'reels', 'direct', 'stories', 'accounts', 'share'].includes(m[1])) {
           return { type: 'ig_profile', label: 'Instagram DP', iconKey: 'instagram' };
         }
       }
+      if (u.includes('pinterest.') || u.includes('pin.it/')) return { type: 'generic', label: 'Pinterest Media', iconKey: 'generic' };
 
       // Twitter / X Profile DP vs Tweet
       if ((u.includes('twitter.com') || u.includes('x.com')) && !u.includes('/status/')) {
@@ -1542,8 +1544,14 @@
           } else if (data.is_4k) {
             extra = ' • 4K UHD';
           } else if (data.is_carousel) {
-            extra = ` • ${data.item_count} Items in Carousel`;
-            detectedStatus.innerHTML = `<span style="color: #38bdf8; font-weight: 500;">Instagram Carousel (${data.item_count} Items + ZIP Bundle) • Ready</span>`;
+            const count = Number(data.item_count) || 0;
+            extra = ` • ${count} Items in Carousel`;
+            detectedStatus.textContent = '';
+            const span = document.createElement('span');
+            span.style.color = '#38bdf8';
+            span.style.fontWeight = '500';
+            span.textContent = `Instagram Carousel (${count} Items + ZIP Bundle) • Ready`;
+            detectedStatus.appendChild(span);
           } else if (data.is_post) {
             detectedStatus.innerHTML = `<span style="color: #ef4444; font-weight: 500;">YouTube Community Post • HD Image Extracted</span>`;
           } else if (data.is_profile) {
@@ -1582,7 +1590,12 @@
       if (errorTimeout) clearTimeout(errorTimeout);
       progressBox.classList.remove('show');
       const cleanMsg = (msg || 'Download error occurred. Please check the link.').replace(/^⚠️\s*/, '');
-      detectedStatus.innerHTML = `<span style="color: var(--red); font-weight: 500;">⚠️ ${cleanMsg}</span>`;
+      detectedStatus.textContent = '';
+      const span = document.createElement('span');
+      span.style.color = 'var(--red)';
+      span.style.fontWeight = '500';
+      span.textContent = `⚠️ ${cleanMsg}`;
+      detectedStatus.appendChild(span);
       errorTimeout = setTimeout(() => {
         detectedStatus.textContent = 'Ready to download';
       }, 10000);
@@ -1618,19 +1631,22 @@
             body: JSON.stringify(payload)
           });
           const data = await res.json();
-          if (data.task_id) {
+          if (res.ok && data.task_id) {
             pollTask(data.task_id);
           } else {
-            throw new Error(data.detail || 'Download failed to start');
+            const detail = Array.isArray(data.detail)
+              ? data.detail.map(e => e.msg || String(e)).join('; ')
+              : (data.detail || 'Download failed to start');
+            throw new Error(detail);
           }
           return;
         }
 
         // ⚡ INSTANT CHROME DIRECT DOWNLOAD (Native browser line-rate speed)
-        btnText.textContent = 'Fetching info...';
-        updateProgress(20, 'Getting video info...', '');
+        btnText.textContent = 'Preparing stream...';
+        updateProgress(25, 'Verifying media stream...', '');
 
-        // Step 1: Get video title for proper filename
+        // Step 1: Get video title for fallback filename
         let dlFilename = 'media';
         try {
           const infoRes = await fetch(`/info?url=${encodeURIComponent(targetUrl)}`);
@@ -1642,20 +1658,55 @@
           }
         } catch (_) {}
 
-        // Step 2: Determine extension from format
-        const extMap = { mp3: 'mp3', '1080p': 'mp4', '720p': 'mp4', '480p': 'mp4', '4k': 'mp4', '8k': 'mp4', best: 'mp4' };
-        const ext = extMap[selectedFormat] || 'mp4';
-        const fullFilename = `${dlFilename}.${ext}`;
-
-        btnText.textContent = 'Downloading in Chrome...';
-        updateProgress(60, `Downloading: ${fullFilename}`, 'Fast Download');
+        // Step 2: Determine fallback extension from format & detected media type
+        const bestExt = currentDetectedType === 'spotify'
+          ? 'mp3'
+          : (['yt_channel', 'ig_post'].includes(currentDetectedType) ? 'zip'
+          : (currentDetectedType === 'yt_post' || currentDetectedType === 'ig_profile' || currentDetectedType === 'twitter_profile' ? 'jpg' : 'mp4'));
+        const extMap = {
+          mp3: 'mp3', '256k': 'mp3', '192k': 'mp3', '128k': 'mp3',
+          m4a: 'm4a', wav: 'wav',
+          '1080p': 'mp4', '720p': 'mp4', '480p': 'mp4', '360p': 'mp4', '4k': 'mp4', '8k': 'mp4',
+          thumbnail: 'jpg', avatar: 'jpg', banner: 'jpg',
+          best: bestExt
+        };
+        const ext = extMap[selectedFormat] || bestExt;
+        let fullFilename = `${dlFilename}.${ext}`;
 
         const streamUrl = `/stream?url=${encodeURIComponent(targetUrl)}&format=${encodeURIComponent(selectedFormat)}`;
-        
-        // Step 3: Trigger Chrome native download with proper filename
+
+        // Step 3: Preflight HEAD verify so failed/blocked links surface real errors instead of saving error JSON
+        const headRes = await fetch(streamUrl, { method: 'HEAD' });
+        if (!headRes.ok) {
+          let errMsg = `Stream failed (HTTP ${headRes.status})`;
+          try {
+            const errRes = await fetch(streamUrl);
+            const errData = await errRes.json();
+            if (errData && errData.detail) {
+              errMsg = Array.isArray(errData.detail)
+                ? errData.detail.map(e => e.msg || String(e)).join('; ')
+                : String(errData.detail);
+            }
+          } catch (_) {}
+          throw new Error(errMsg);
+        }
+
+        const cd = headRes.headers.get('Content-Disposition') || '';
+        const utf8Match = cd.match(/filename\*=UTF-8''([^;\n]+)/i);
+        const plainMatch = cd.match(/filename="([^"]+)"/i);
+        if (utf8Match && utf8Match[1]) {
+          try { fullFilename = decodeURIComponent(utf8Match[1]); } catch (_) {}
+        } else if (plainMatch && plainMatch[1]) {
+          fullFilename = plainMatch[1];
+        }
+
+        btnText.textContent = 'Downloading in Chrome...';
+        updateProgress(75, `Starting: ${fullFilename}`, 'Fast Download');
+
+        // Step 4: Trigger Chrome native download with verified filename
         const dlAnchor = document.createElement('a');
         dlAnchor.href = streamUrl;
-        dlAnchor.download = fullFilename;   // ← proper filename, no more stream.json!
+        dlAnchor.download = fullFilename;
         document.body.appendChild(dlAnchor);
         dlAnchor.click();
         document.body.removeChild(dlAnchor);
@@ -1663,9 +1714,14 @@
         setTimeout(() => {
           stopLiveStopwatch();
           progressBox.classList.remove('show');
-          detectedStatus.innerHTML = `<span style="color: var(--green); font-weight: 500;">⚡ "${fullFilename}" downloading in Chrome!</span>`;
+          detectedStatus.textContent = '';
+          const span = document.createElement('span');
+          span.style.color = 'var(--green)';
+          span.style.fontWeight = '500';
+          span.textContent = `⚡ "${fullFilename}" downloading in Chrome!`;
+          detectedStatus.appendChild(span);
           resetButton();
-        }, 1500);
+        }, 900);
 
       } catch (err) {
         stopLiveStopwatch();
@@ -1726,6 +1782,12 @@
             stopLiveStopwatch();
             progressBox.classList.remove('show');
             showError(data.error);
+            resetButton();
+          } else if (data.status === 'cancelled') {
+            clearInterval(pollInterval);
+            stopLiveStopwatch();
+            progressBox.classList.remove('show');
+            showError('Download cancelled.');
             resetButton();
           }
         } catch (_) {}

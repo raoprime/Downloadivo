@@ -20,6 +20,9 @@ jobs:
       - name: Update vercel.json with new tunnel URL
         run: |
           TUNNEL="${{ github.event.inputs.tunnel_url }}"
+          TUNNEL="${TUNNEL#https://}"
+          TUNNEL="${TUNNEL#http://}"
+          TUNNEL="${TUNNEL%/}"
           echo "Updating tunnel to: $TUNNEL"
           cat > vercel.json << EOF
           {
@@ -29,18 +32,27 @@ jobs:
             "outputDirectory": ".",
             "cleanUrls": true,
             "rewrites": [
-              { "source": "/health",              "destination": "https://${TUNNEL}/health" },
-              { "source": "/system-info",         "destination": "https://${TUNNEL}/system-info" },
-              { "source": "/info",                "destination": "https://${TUNNEL}/info" },
-              { "source": "/download",            "destination": "https://${TUNNEL}/download" },
-              { "source": "/status/:path*",       "destination": "https://${TUNNEL}/status/:path*" },
-              { "source": "/file/:path*",         "destination": "https://${TUNNEL}/file/:path*" },
-              { "source": "/download-file/:path*","destination": "https://${TUNNEL}/download-file/:path*" },
-              { "source": "/open-file",           "destination": "https://${TUNNEL}/open-file" },
-              { "source": "/open-folder",         "destination": "https://${TUNNEL}/open-folder" },
-              { "source": "/stream",              "destination": "https://${TUNNEL}/stream" },
-              { "source": "/downloads",           "destination": "https://${TUNNEL}/downloads" },
-              { "source": "/cancel/:path*",       "destination": "https://${TUNNEL}/cancel/:path*" }
+              { "source": "/Downloadivo_v6.0.3.apk", "destination": "https://${TUNNEL}/Downloadivo_v6.0.3.apk" },
+              { "source": "/downloadivo-v6.0.3.apk", "destination": "https://${TUNNEL}/Downloadivo_v6.0.3.apk" },
+              { "source": "/Downloadivo_v6.apk", "destination": "https://${TUNNEL}/Downloadivo_v6.0.3.apk" },
+              { "source": "/version", "destination": "https://${TUNNEL}/version" },
+              { "source": "/api/version", "destination": "https://${TUNNEL}/api/version" },
+              { "source": "/downloadivo.apk", "destination": "https://${TUNNEL}/Downloadivo_v6.0.3.apk" },
+              { "source": "/api/downloadivo.apk", "destination": "https://${TUNNEL}/Downloadivo_v6.0.3.apk" },
+              { "source": "/health", "destination": "https://${TUNNEL}/health" },
+              { "source": "/system-info", "destination": "https://${TUNNEL}/system-info" },
+              { "source": "/info", "destination": "https://${TUNNEL}/info" },
+              { "source": "/download", "destination": "https://${TUNNEL}/download" },
+              { "source": "/status/:path*", "destination": "https://${TUNNEL}/status/:path*" },
+              { "source": "/file/:path*", "destination": "https://${TUNNEL}/file/:path*" },
+              { "source": "/download-file/:path*", "destination": "https://${TUNNEL}/download-file/:path*" },
+              { "source": "/open-file", "destination": "https://${TUNNEL}/open-file" },
+              { "source": "/open-folder", "destination": "https://${TUNNEL}/open-folder" },
+              { "source": "/stream", "destination": "https://${TUNNEL}/stream" },
+              { "source": "/stream.mp4", "destination": "https://${TUNNEL}/stream.mp4" },
+              { "source": "/stream.mp3", "destination": "https://${TUNNEL}/stream.mp3" },
+              { "source": "/downloads", "destination": "https://${TUNNEL}/downloads" },
+              { "source": "/cancel/:path*", "destination": "https://${TUNNEL}/cancel/:path*" }
             ]
           }
           EOF

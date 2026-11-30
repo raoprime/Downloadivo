@@ -1,39 +1,52 @@
-import ipaddress
-import socket
-import hashlib
 """
 FastDownloader Studio Multi-Engine Backend
-Engine 1: Instaloader Pro (Instagram Reels, Photos, Carousels, Stories)
-Engine 2: Spotify Cloud Engine (Spotify Track/Album to 320kbps MP3 + Album Art)
-Engine 3: yt-dlp Core Engine (YouTube Videos, Shorts, Playlists, X/Twitter, TikTok, Reddit, FB)
-Engine 4: Direct Stream Engine (Direct media files via chunked HTTP stream)
+Engine 1: Instagram Specialist (yt-dlp + curl_cffi + Instaloader fallback)
+Engine 2: Spotify Cloud Engine (Spotify metadata -> YouTube Music 320kbps MP3 + Cover Art)
+Engine 3: Direct Stream Engine (SSRF-safe HTTP range streaming)
+Engine 4: yt-dlp Core Engine (YouTube Videos, Shorts, Playlists, X/Twitter, TikTok, Reddit, FB)
+Engine 5: YouTube Community Post & Channel Art Engine
 """
 
+import asyncio
+import base64
+import concurrent.futures
+import hashlib
+import io
+import ipaddress
+import json
 import os
 import re
-import sys
 import shutil
+import socket
+import subprocess
+import sys
 import threading
+import time
+import urllib.parse
+import urllib.request
 import uuid
 import webbrowser
-import urllib.request
-import json
-import subprocess
-import time
 import zipfile
-import concurrent.futures
 from datetime import datetime
 from pathlib import Path
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
-from fastapi import FastAPI, HTTPException, Request, BackgroundTasks
-from fastapi.responses import HTMLResponse, JSONResponse, FileResponse, StreamingResponse, Response
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field, field_validator
+import certifi
+import instaloader
 import uvicorn
 import yt_dlp
-import instaloader
+from fastapi import BackgroundTasks, FastAPI, HTTPException, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+# Ensure TLS verification always uses an up-to-date CA bundle (fixes Windows SSL store gaps)
+try:
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+    os.environ.setdefault("REQUESTS_CA_BUNDLE", certifi.where())
+except Exception:
+    pass
 
 # ──────────────────────────────────────────────────────────────
 # Storage & Directories
@@ -43,6 +56,7 @@ DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 ASSETS_DIR = Path(__file__).parent / "assets"
 ASSETS_DIR.mkdir(parents=True, exist_ok=True)
 
+_DENO_PATH = shutil.which("deno") or shutil.which("deno.exe") or ""
 _NODE_PATH = shutil.which("node") or shutil.which("node.exe") or ""
 _FFMPEG_PATH = shutil.which("ffmpeg") or shutil.which("ffmpeg.exe") or ""
 _ARIA2C_PATH = (
@@ -51,6 +65,27 @@ _ARIA2C_PATH = (
     or (str((Path(__file__).parent / "bin" / "aria2c.exe").resolve()) if (Path(__file__).parent / "bin" / "aria2c.exe").exists() else "")
     or ("C:\\Users\\DELL\\AppData\\Local\\Microsoft\\WinGet\\Links\\aria2c.exe" if Path("C:\\Users\\DELL\\AppData\\Local\\Microsoft\\WinGet\\Links\\aria2c.exe").exists() else "")
 )
+
+# Runtime environment flags
+IS_CLOUD_ENV = bool(
+    os.environ.get("RENDER")
+    or os.environ.get("RENDER_EXTERNAL_URL")
+    or os.environ.get("SPACE_ID")
+    or os.environ.get("EPHEMERAL_STORAGE", "0") == "1"
+    or not hasattr(os, "startfile")
+)
+IS_EPHEMERAL = os.environ.get("EPHEMERAL_STORAGE", "0") == "1" or not hasattr(os, "startfile")
+FILE_RETENTION_SECONDS = int(os.environ.get("FILE_RETENTION_SECONDS", 1800))
+
+
+def _get_js_runtimes() -> dict:
+    runtimes = {}
+    if _DENO_PATH:
+        runtimes["deno"] = {"path": _DENO_PATH}
+    if _NODE_PATH:
+        runtimes["node"] = {"path": _NODE_PATH}
+    return runtimes
+
 
 # ──────────────────────────────────────────────────────────────
 # Anti-Block, Proxy, Cookies & User-Agent Rotation Pool
@@ -66,6 +101,9 @@ USER_AGENTS = [
 ]
 _ua_counter = 0
 _ua_lock = threading.Lock()
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+_RUNTIME_COOKIE_FILE = Path(__file__).parent / ".runtime_cookies.txt"
+
 
 def _get_random_user_agent() -> str:
     global _ua_counter
@@ -73,22 +111,46 @@ def _get_random_user_agent() -> str:
         _ua_counter = (_ua_counter + 1) % len(USER_AGENTS)
         return USER_AGENTS[_ua_counter]
 
+
 def _get_cookie_file() -> Optional[str]:
-    """Auto-detects browser cookies.txt in environment or common paths."""
+    """Auto-detects cookies.txt or materializes base64/text cookies from environment."""
+    env_b64 = (
+        os.environ.get("COOKIES_B64")
+        or os.environ.get("YOUTUBE_COOKIES_B64")
+        or os.environ.get("INSTAGRAM_COOKIES_B64")
+    )
+    if env_b64:
+        try:
+            decoded = base64.b64decode(env_b64.strip()).decode("utf-8", errors="ignore")
+            if decoded.strip():
+                _RUNTIME_COOKIE_FILE.write_text(decoded, encoding="utf-8")
+                return str(_RUNTIME_COOKIE_FILE.resolve())
+        except Exception:
+            pass
+
+    env_text = os.environ.get("COOKIES_TEXT")
+    if env_text and env_text.strip():
+        try:
+            _RUNTIME_COOKIE_FILE.write_text(env_text, encoding="utf-8")
+            return str(_RUNTIME_COOKIE_FILE.resolve())
+        except Exception:
+            pass
+
     env_cookie = os.environ.get("COOKIES_PATH") or os.environ.get("COOKIES_FILE") or os.environ.get("YOUTUBE_COOKIES")
     if env_cookie and Path(env_cookie).is_file() and Path(env_cookie).stat().st_size > 0:
         return str(Path(env_cookie).resolve())
-    
+
     candidates = [
         Path(__file__).parent / "cookies.txt",
         Path(__file__).parent / "youtube_cookies.txt",
-        DOWNLOAD_DIR / "cookies.txt",
+        _RUNTIME_COOKIE_FILE,
         Path.home() / "cookies.txt",
     ]
     for c in candidates:
         if c.is_file() and c.stat().st_size > 0:
             return str(c.resolve())
     return None
+
 
 def _get_proxy_url() -> Optional[str]:
     """Retrieves residential or datacenter proxy URL if configured via environment."""
@@ -99,53 +161,63 @@ def _get_proxy_url() -> Optional[str]:
         or os.environ.get("ALL_PROXY")
     )
 
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text or "")
+
+
 def _clean_error_message(err_raw: str, url: str = "") -> str:
-    """Transforms raw stack traces into clear, actionable, structured messages."""
-    err_str = str(err_raw)
+    """Transforms raw stack traces & ANSI logs into clear, actionable messages."""
+    err_str = _strip_ansi(str(err_raw))
     err_lower = err_str.lower()
-    
+
     if "sign in to confirm you’re not a bot" in err_lower or "sign in to confirm you're not a bot" in err_lower:
-        return "YouTube bot check triggered. Please supply a cookies.txt file or configure a PROXY_URL."
-    elif "private video" in err_lower or "this video is private" in err_lower:
+        return "YouTube bot verification triggered on this server IP. Supply cookies or retry via residential tunnel."
+    if "empty media response" in err_lower or ("instagram" in err_lower and ("login" in err_lower or "401" in err_lower or "not granting access" in err_lower)):
+        return "Instagram requires session cookies for this post/reel (login wall or rate limit)."
+    if "private video" in err_lower or "this video is private" in err_lower:
         return "This video is private, members-only, or requires creator authentication."
-    elif "video unavailable" in err_lower or "has been removed" in err_lower:
+    if "video unavailable" in err_lower or "has been removed" in err_lower:
         return "This video is unavailable or has been removed by the uploader."
-    elif "age" in err_lower and ("restricted" in err_lower or "confirm your age" in err_lower):
+    if "age" in err_lower and ("restricted" in err_lower or "confirm your age" in err_lower):
         return "This video is age-restricted and requires account authentication (cookies.txt)."
-    elif "not available in your country" in err_lower or "geo-restricted" in err_lower or "blocked in your country" in err_lower:
-        return "This media is geo-restricted in your server region. Configure PROXY_URL to bypass."
-    elif "rate limit" in err_lower or "429" in err_lower or "too many requests" in err_lower:
-        return "Platform rate limit reached (HTTP 429). Please wait a few moments or route via PROXY_URL."
-    elif "unsupported url" in err_lower:
+    if "not available in your country" in err_lower or "geo-restricted" in err_lower or "not available from your location" in err_lower or "blocked in your country" in err_lower:
+        return "This media is geo-restricted in the active server region."
+    if "rate limit" in err_lower or "429" in err_lower or "too many requests" in err_lower:
+        return "Platform rate limit reached (HTTP 429). Please wait a few moments or switch endpoint."
+    if "unsupported url" in err_lower:
         return "The provided URL is not supported or not recognized as valid media."
-    
+
     clean = re.sub(r"ERROR:\s*(\[[^\]]+\]\s*)?", "", err_str).strip()
     if "; please report this issue" in clean:
         clean = clean.split("; please report this issue")[0].strip()
     clean = clean.split("\n")[0].strip()
     return clean[:250] if clean else "Unable to process media stream. Please verify the URL."
 
+
 def _cleanup_temp_files(stem_prefix: str):
     """Automatically removes intermediate unmerged stream fragments or part files."""
     try:
-        clean_stem = re.sub(r"[^\w\s-]", "", stem_prefix[:20]).strip().lower()
-        if not clean_stem:
-            return
+        clean_stem = re.sub(r"[^\w\s-]", "", (stem_prefix or "")[:20]).strip().lower()
         for item in DOWNLOAD_DIR.iterdir():
             if item.is_file():
                 name_lower = item.name.lower()
-                if clean_stem in name_lower:
-                    if (
-                        re.search(r"\.f\d+\.(mp4|m4a|webm|mkv)$", name_lower)
-                        or name_lower.endswith(".part")
-                        or name_lower.endswith(".ytdl")
-                    ):
-                        try:
-                            item.unlink()
-                        except Exception:
-                            pass
+                is_temp_ext = (
+                    re.search(r"\.f\d+\.(mp4|m4a|webm|mkv)$", name_lower)
+                    or re.search(r"\.temp\.(mp4|webm|mkv)$", name_lower)
+                    or name_lower.endswith(".part")
+                    or name_lower.endswith(".ytdl")
+                    or name_lower.endswith(".aria2")
+                    or ".part." in name_lower
+                )
+                if is_temp_ext and (not clean_stem or clean_stem in name_lower):
+                    try:
+                        item.unlink(missing_ok=True)
+                    except Exception:
+                        pass
     except Exception:
         pass
+
 
 def _is_safe_file_path(target: Path, base_dir: Path = DOWNLOAD_DIR) -> bool:
     """Security check: guarantees path cannot traverse outside base directory."""
@@ -156,73 +228,113 @@ def _is_safe_file_path(target: Path, base_dir: Path = DOWNLOAD_DIR) -> bool:
     except Exception:
         return False
 
+
+def _is_ip_restricted(ip_obj) -> bool:
+    if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_reserved or ip_obj.is_multicast or ip_obj.is_unspecified:
+        return True
+    v4_mapped = getattr(ip_obj, "ipv4_mapped", None)
+    if v4_mapped and _is_ip_restricted(v4_mapped):
+        return True
+    return False
+
+
 def _is_ssrf_safe_url(raw_url: str, is_remote: bool = True) -> bool:
-    """Prevents Server-Side Request Forgery and recursive loopback deadlocks."""
+    """Prevents Server-Side Request Forgery (IPv4 & IPv6, fail-closed on local/metadata)."""
     try:
-        import urllib.parse
-        parsed = urllib.parse.urlparse(raw_url.strip())
-        if parsed.scheme not in ("http", "https"):
+        parsed = urllib.parse.urlparse((raw_url or "").strip())
+        if parsed.scheme.lower() not in ("http", "https"):
             return False
         host = parsed.hostname
         if not host:
             return False
-        # Always block loopback and local ports to prevent recursive self-deadlocks
-        if host.lower() in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal"):
+        host_lower = host.lower().rstrip(".")
+        if host_lower in ("localhost", "127.0.0.1", "::1", "0.0.0.0", "metadata.google.internal", "169.254.169.254"):
             return False
-        if is_remote:
-            try:
-                ip = ipaddress.ip_address(host)
-                if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
+
+        # Validate literal IPs immediately
+        try:
+            ip = ipaddress.ip_address(host_lower)
+            if _is_ip_restricted(ip):
+                return False
+            return True
+        except ValueError:
+            pass
+
+        # Resolve both IPv4 & IPv6 DNS records (fail-closed when remote)
+        try:
+            infos = socket.getaddrinfo(host_lower, None, type=socket.SOCK_STREAM)
+            if not infos and is_remote:
+                return False
+            for _, _, _, _, sockaddr in infos:
+                ip_str = sockaddr[0].split("%")[0]
+                ip = ipaddress.ip_address(ip_str)
+                if _is_ip_restricted(ip):
                     return False
-            except ValueError:
-                try:
-                    resolved_ip = socket.gethostbyname(host)
-                    ip = ipaddress.ip_address(resolved_ip)
-                    if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_unspecified:
-                        return False
-                except Exception:
-                    pass
+        except Exception:
+            if is_remote:
+                return False
         return True
     except Exception:
         return False
 
-def _update_ytdlp():
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def __init__(self, is_remote: bool = True):
+        self.is_remote = is_remote
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        abs_url = urllib.parse.urljoin(req.full_url, newurl)
+        if not _is_ssrf_safe_url(abs_url, self.is_remote):
+            raise urllib.error.URLError("Blocked unsafe redirect target")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _safe_urlopen(req_or_url, timeout: int = 15, is_remote: bool = True):
+    if isinstance(req_or_url, str):
+        target = req_or_url
+    else:
+        target = req_or_url.full_url
+    if not _is_ssrf_safe_url(target, is_remote):
+        raise ValueError("Blocked unsafe URL")
+    opener = urllib.request.build_opener(_SafeRedirectHandler(is_remote=is_remote))
+    return opener.open(req_or_url, timeout=timeout)
+
+
+def _update_ytdlp() -> Tuple[bool, str]:
     """Execute yt-dlp update and return (success, message)."""
+    if IS_CLOUD_ENV:
+        return False, "Runtime pip self-update is disabled in immutable cloud containers."
     try:
-        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp"]
+        cmd = [sys.executable, "-m", "pip", "install", "--upgrade", "yt-dlp", "yt-dlp-ejs"]
         res = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
         out = ((res.stdout or "") + " " + (res.stderr or "")).strip()
-        return True, out
+        return (res.returncode == 0), out
     except Exception as e:
         return False, str(e)
 
+
 def _start_ytdlp_auto_updater():
-    """Background daemon thread ensuring yt-dlp core extractor never becomes outdated."""
+    """Background daemon thread keeping yt-dlp updated on local desktop installs."""
+    if IS_CLOUD_ENV:
+        return
+
     def worker():
-        time.sleep(10)
+        time.sleep(20)
         while True:
             try:
                 ok, msg = _update_ytdlp()
                 if ok and "Successfully installed" in msg:
-                    print(f"[YTDLP-UPDATER] Successfully updated yt-dlp: {msg}")
-                elif ok:
-                    print(f"[YTDLP-UPDATER] yt-dlp is up to date ({yt_dlp.version.__version__}).")
-                else:
-                    print(f"[YTDLP-UPDATER] Check warning: {msg}")
-            except Exception as e:
-                print(f"[YTDLP-UPDATER] Check warning: {e}")
+                    print(f"[YTDLP-UPDATER] Updated yt-dlp: {msg[:180]}")
+            except Exception:
+                pass
             time.sleep(12 * 3600)
 
     t = threading.Thread(target=worker, daemon=True, name="YtDlpAutoUpdater")
     t.start()
 
-# Launch auto-updater on startup
+
 _start_ytdlp_auto_updater()
 
-# Storage Configuration
-# Ephemeral pruning enabled on cloud/headless or if explicitly set via EPHEMERAL_STORAGE=1
-IS_EPHEMERAL = os.environ.get("EPHEMERAL_STORAGE", "0") == "1" or not hasattr(os, "startfile")
-FILE_RETENTION_SECONDS = int(os.environ.get("FILE_RETENTION_SECONDS", 1800))
 
 # ──────────────────────────────────────────────────────────────
 # Windows System Wake-Lock & Power Guard (24/7 Resilience)
@@ -232,60 +344,63 @@ def _enable_system_wakelock():
     try:
         if sys.platform == "win32":
             import ctypes
-            # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001)
             ctypes.windll.kernel32.SetThreadExecutionState(0x80000001)
             print("[INFO] Windows system wake-lock active (24/7 background mode)")
     except Exception as e:
         print(f"[WARN] Wake-lock could not be set: {e}")
 
+
 _enable_system_wakelock()
 
 # ──────────────────────────────────────────────────────────────
-
-def _is_safe_target_url(url: str) -> bool:
-    """Validate URL against SSRF attacks (block private IPs, metadata endpoints, and invalid schemes)."""
-    try:
-        from urllib.parse import urlparse
-        parsed = urlparse(url.strip())
-        if parsed.scheme.lower() not in ("http", "https"):
-            return False
-        hostname = parsed.hostname
-        if not hostname:
-            return False
-        hostname_lower = hostname.lower()
-        if hostname_lower in ("localhost", "127.0.0.1", "::1", "metadata.google.internal"):
-            return False
-        # Block private IP ranges and cloud metadata IPs
-        try:
-            ip_str = socket.gethostbyname(hostname)
-            ip = ipaddress.ip_address(ip_str)
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
-                return False
-        except socket.error:
-            # Let yt-dlp handle external resolution failures
-            pass
-        return True
-    except Exception:
-        return False
-
-# In-Memory Rate Limiter (Token Bucket / Anti-Abuse)
+# In-Memory Rate Limiter (Non-Spoofable Client IP)
 # ──────────────────────────────────────────────────────────────
 _request_counts: Dict[str, List[float]] = {}
 _rate_limit_lock = threading.Lock()
 
-def _get_real_client_ip(request: Request) -> str:
-    """Extract real client IP prioritizing Cloudflare and reverse-proxy headers."""
-    cf_ip = request.headers.get("cf-connecting-ip")
-    if cf_ip and cf_ip.strip():
-        return cf_ip.strip()
-    x_forwarded = request.headers.get("x-forwarded-for")
-    if x_forwarded and x_forwarded.strip():
-        return x_forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "127.0.0.1"
 
-def _check_rate_limit(client_ip: str, max_requests: int = 60, window_seconds: int = 60, is_local_exempt: bool = True) -> bool:
+def _is_remote_request(request: Optional[Request]) -> bool:
+    """Strictly determine whether a request came from a non-local caller without trusting spoofed headers."""
+    if IS_CLOUD_ENV:
+        return True
+    if not request:
+        return False
+    host_hdr = (request.headers.get("host") or "").lower()
+    if any(k in host_hdr for k in ("trycloudflare.com", "onrender.com", "vercel.app", "hf.space")):
+        return True
+    # Cloudflare Tunnel sets cf-ray / cf-connecting-ip when proxying from internet
+    if request.headers.get("cf-ray") or request.headers.get("cf-connecting-ip"):
+        return True
+    peer_ip = request.client.host if request.client else "127.0.0.1"
+    # If connection came through local cloudflared daemon on loopback WITH X-Forwarded-For, treat as remote
+    if peer_ip in ("127.0.0.1", "::1", "localhost") and (request.headers.get("x-forwarded-for") or request.headers.get("x-forwarded-proto") == "https"):
+        return True
+    return peer_ip not in ("127.0.0.1", "::1", "localhost") and not peer_ip.startswith("192.168.") and not peer_ip.startswith("10.")
+
+
+def _get_real_client_ip(request: Optional[Request]) -> str:
+    """Extract client IP while preventing loopback rate-limit bypass via spoofed headers."""
+    if not request:
+        return "127.0.0.1"
+    peer_ip = request.client.host if request.client else "127.0.0.1"
+    is_remote = _is_remote_request(request)
+    if not is_remote:
+        return peer_ip
+    cf_ip = (request.headers.get("cf-connecting-ip") or "").strip()
+    if cf_ip and cf_ip not in ("127.0.0.1", "::1", "localhost"):
+        return cf_ip
+    xff = (request.headers.get("x-forwarded-for") or "").strip()
+    if xff:
+        # Take rightmost untrusted proxy hop or first non-loopback address
+        parts = [p.strip() for p in xff.split(",") if p.strip() and p.strip() not in ("127.0.0.1", "::1", "localhost")]
+        if parts:
+            return parts[-1]
+    return f"remote:{peer_ip}"
+
+
+def _check_rate_limit(client_ip: str, max_requests: int = 80, window_seconds: int = 60, is_local_exempt: bool = True) -> bool:
     """Sliding-window rate limiter per client IP address."""
-    if is_local_exempt and client_ip in ["127.0.0.1", "localhost", "::1"]:
+    if is_local_exempt and client_ip in ("127.0.0.1", "localhost", "::1"):
         return True
     now = time.time()
     with _rate_limit_lock:
@@ -303,12 +418,18 @@ def _check_rate_limit(client_ip: str, max_requests: int = 60, window_seconds: in
                     del _request_counts[ip]
         return True
 
+
 _cached_tunnel_url = ""
 _tunnel_lock = threading.Lock()
 _last_cf_check = 0.0
 
+
 def _get_public_tunnel_url() -> str:
     global _cached_tunnel_url, _last_cf_check
+    if IS_CLOUD_ENV:
+        cloud_url = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("PUBLIC_URL") or "https://downloadivo.onrender.com"
+        return cloud_url.rstrip("/")
+
     now = time.time()
     with _tunnel_lock:
         if _cached_tunnel_url and (now - _last_cf_check < 15):
@@ -318,7 +439,6 @@ def _get_public_tunnel_url() -> str:
     url_file = Path(__file__).parent / "tunnel_url.txt"
     cf_log = Path(__file__).parent / "cloudflared.log"
 
-    # 1. Check cloudflared.log for latest tunnel creation
     active_tunnel = ""
     if cf_log.exists():
         try:
@@ -329,17 +449,15 @@ def _get_public_tunnel_url() -> str:
         except Exception:
             pass
 
-    # 2. Check tunnel_url.txt
     file_tunnel = ""
     if url_file.exists():
         try:
-            txt = url_file.read_text("utf-8").strip()
-            if txt.startswith("http") and "trycloudflare.com" in txt:
+            txt = url_file.read_text("utf-8").strip().rstrip("/")
+            if txt.startswith("https://") and "trycloudflare.com" in txt:
                 file_tunnel = txt
         except Exception:
             pass
 
-    # Prefer active tunnel from live cloudflared log, then stored file tunnel
     chosen = active_tunnel or file_tunnel
     if chosen:
         if active_tunnel and active_tunnel != file_tunnel:
@@ -351,46 +469,66 @@ def _get_public_tunnel_url() -> str:
             _cached_tunnel_url = chosen
         return chosen
 
-    # 3. Fallback to permanent cloud deployment URLs (e.g. Render / Hugging Face / Vercel)
-    cloud_url = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("PUBLIC_URL") or "https://downloadivo.onrender.com"
-    return cloud_url.rstrip("/")
+    return "https://downloadivo.onrender.com"
+
 
 def _cleanup_old_files_daemon():
-    """Background storage pruner, tunnel sync, and cloud keep-alive daemon."""
+    """Background storage pruner, tunnel sync, and external cloud keep-alive daemon."""
     last_keepalive = 0.0
+    is_render_container = bool(os.environ.get("RENDER") or os.environ.get("RENDER_EXTERNAL_URL"))
     while True:
         try:
-            time.sleep(15)  # Quick check every 15 seconds
+            time.sleep(15)
             now = time.time()
-            
-            # 1. Sync tunnel URL
             _get_public_tunnel_url()
 
-            # 2. Keep Render cloud instance warm so there is zero cold-start latency
-            if now - last_keepalive > 600:
+            # Ping Render externally from desktop daemon every 10 minutes (skip redundant self-ping inside Render)
+            if not is_render_container and (now - last_keepalive > 600):
                 last_keepalive = now
                 try:
-                    import urllib.request
                     req = urllib.request.Request(
                         "https://downloadivo.onrender.com/health",
                         headers={"User-Agent": "Downloadivo-KeepAlive/6.0"}
                     )
-                    with urllib.request.urlopen(req, timeout=10) as resp:
+                    with urllib.request.urlopen(req, timeout=10):
                         pass
                 except Exception:
                     pass
 
-            # 3. Clean temporary files
+            # Prune expired task registry entries (> 6h)
+            with _lock:
+                stale_tasks = [
+                    k for k, v in downloads.items()
+                    if v.get("status") in ("done", "error", "cancelled") and (now - v.get("start_ts", now) > 21600)
+                ]
+                for k in stale_tasks:
+                    downloads.pop(k, None)
+
+            # Prune temp fragments (always) & old media (in ephemeral/cloud)
             if DOWNLOAD_DIR.exists():
-                for f in DOWNLOAD_DIR.glob("*"):
-                    if not f.is_file() or f.name.endswith(".gitkeep"):
-                        continue
+                for f in list(DOWNLOAD_DIR.iterdir()):
                     try:
+                        if f.is_dir():
+                            # Clean empty/old per-task isolation folders
+                            dir_age = now - f.stat().st_mtime
+                            if IS_EPHEMERAL and dir_age > FILE_RETENTION_SECONDS:
+                                shutil.rmtree(f, ignore_errors=True)
+                            elif dir_age > 1800 and not any(f.iterdir()):
+                                f.rmdir()
+                            continue
+                        if not f.is_file() or f.name.endswith(".gitkeep") or f.name.startswith("."):
+                            continue
                         age = now - f.stat().st_mtime
-                        # Prune orphaned partial temp files older than 30 mins
-                        if (f.name.endswith(".part") or f.name.endswith(".ytdl")) and age > 1800:
+                        fname_l = f.name.lower()
+                        is_partial = (
+                            fname_l.endswith(".part")
+                            or fname_l.endswith(".ytdl")
+                            or fname_l.endswith(".aria2")
+                            or ".temp." in fname_l
+                            or bool(re.search(r"\.f\d+\.(mp4|m4a|webm|mkv)$", fname_l))
+                        )
+                        if is_partial and age > 1800:
                             f.unlink(missing_ok=True)
-                        # Only prune finished media files in cloud / ephemeral deployments
                         elif IS_EPHEMERAL and age > FILE_RETENTION_SECONDS:
                             f.unlink(missing_ok=True)
                     except Exception:
@@ -398,17 +536,19 @@ def _cleanup_old_files_daemon():
         except Exception:
             pass
 
+
 _cleaner_thread = threading.Thread(target=_cleanup_old_files_daemon, daemon=True, name="storage_cleaner")
 _cleaner_thread.start()
 
-app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.0")
+app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.3")
 
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_methods=["*"],
+    allow_methods=["GET", "POST", "HEAD", "OPTIONS"],
     allow_headers=["*"],
 )
+
 
 class SecurityHeadersMiddleware:
     def __init__(self, app):
@@ -431,6 +571,7 @@ class SecurityHeadersMiddleware:
 
         await self.app(scope, receive, send_wrapper)
 
+
 app.add_middleware(SecurityHeadersMiddleware)
 
 app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
@@ -438,31 +579,77 @@ app.mount("/assets", StaticFiles(directory=str(ASSETS_DIR)), name="assets")
 
 @app.exception_handler(HTTPException)
 async def http_exception_handler(request: Request, exc: HTTPException):
+    clean_detail = _strip_ansi(str(exc.detail))
     return JSONResponse(
         status_code=exc.status_code,
-        content={"ok": False, "detail": exc.detail, "error": exc.detail, "status_code": exc.status_code},
+        content={"ok": False, "detail": clean_detail, "error": clean_detail, "status_code": exc.status_code},
     )
 
 
 @app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    err_msg = str(exc)
-    for prefix in ["ERROR: ", "[youtube] ", "[generic] ", "[Instagram] "]:
-        err_msg = err_msg.replace(prefix, "")
-    if "; please report this issue" in err_msg:
-        err_msg = err_msg.split("; please report this issue")[0].strip()
+    clean_msg = _clean_error_message(str(exc))
     return JSONResponse(
         status_code=500,
-        content={"ok": False, "detail": err_msg[:250], "error": "Internal processing error", "status_code": 500},
+        content={"ok": False, "detail": clean_msg, "error": "Internal processing error", "status_code": 500},
     )
 
 # Active task state: {task_id: {status, progress, filename, speed, eta, error, ...}}
 downloads: Dict[str, dict] = {}
+_active_procs: Dict[str, List[subprocess.Popen]] = {}
 _lock = threading.Lock()
 
 # Worker thread pool: Controlled concurrency (max 3 concurrent active streams)
 # Ensures maximum line speed per download, prevents rate limits & socket exhaustion
-_executor = concurrent.futures.ThreadPoolExecutor(max_workers=3, thread_name_prefix="dl_worker")
+_executor = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="dl_worker")
+
+
+def _register_proc(task_id: str, proc: subprocess.Popen):
+    with _lock:
+        _active_procs.setdefault(task_id, []).append(proc)
+
+
+def _unregister_proc(task_id: str, proc: subprocess.Popen):
+    with _lock:
+        lst = _active_procs.get(task_id)
+        if lst and proc in lst:
+            lst.remove(proc)
+        if not lst:
+            _active_procs.pop(task_id, None)
+
+
+def _kill_task_procs(task_id: str):
+    with _lock:
+        procs = list(_active_procs.pop(task_id, []))
+    for p in procs:
+        try:
+            if p.poll() is None:
+                p.kill()
+                p.wait(timeout=3)
+        except Exception:
+            pass
+
+
+def _update_task(task_id: str, updates: dict):
+    with _lock:
+        if task_id in downloads:
+            downloads[task_id].update(updates)
+
+
+def _is_task_cancelled(task_id: str) -> bool:
+    with _lock:
+        return downloads.get(task_id, {}).get("status") == "cancelled"
+
+
+def _parse_ts_seconds(ts: str) -> float:
+    ts = ts.strip()
+    if ":" in ts:
+        parts = [float(p) for p in ts.split(":")]
+        if len(parts) == 2:
+            return parts[0] * 60 + parts[1]
+        if len(parts) == 3:
+            return parts[0] * 3600 + parts[1] * 60 + parts[2]
+    return float(ts)
 
 
 # ──────────────────────────────────────────────────────────────
@@ -490,12 +677,21 @@ class DownloadRequest(BaseModel):
     @field_validator("start_time", "end_time")
     @classmethod
     def validate_timestamps(cls, v: Optional[str]) -> Optional[str]:
-        if not v:
+        if v is None or not v.strip():
             return None
         v = v.strip()
-        if re.match(r"^(?:\d{1,2}:)?\d{1,2}:\d{2}$|^\d+(?:\.\d+)?$", v):
-            return v
-        return None
+        if not re.match(r"^(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?$|^\d+(?:\.\d+)?$", v):
+            raise ValueError(f"Invalid timestamp '{v}'. Use SS, MM:SS, or HH:MM:SS.")
+        return v
+
+    @model_validator(mode="after")
+    def validate_trim_range(self):
+        if bool(self.start_time) != bool(self.end_time):
+            raise ValueError("Both start_time and end_time are required for trimming.")
+        if self.start_time and self.end_time:
+            if _parse_ts_seconds(self.end_time) <= _parse_ts_seconds(self.start_time):
+                raise ValueError("end_time must be strictly greater than start_time.")
+        return self
 
 
 class InfoRequest(BaseModel):
@@ -519,30 +715,73 @@ class FileActionRequest(BaseModel):
 # Helper Utilities
 # ──────────────────────────────────────────────────────────────
 def _clean_filename(text: str) -> str:
-    return "".join(c for c in text if c.isalnum() or c in (" ", "-", "_", ".", "(", ")")).strip()[:90]
+    base = os.path.basename((text or "").strip())
+    cleaned = "".join(c for c in base if c.isalnum() or c in (" ", "-", "_", ".", "(", ")")).strip(" .")
+    if not cleaned or cleaned in (".", ".."):
+        return f"media_{uuid.uuid4().hex[:6]}"
+    return cleaned[:90]
 
 
 # Standard video resolution bitrates & size benchmarks
 _STANDARD_BITRATES = {4320: 35000, 2160: 18000, 1440: 9000, 1080: 4200, 720: 2200, 480: 1000, 360: 500, 240: 300, 144: 150}
 _STANDARD_DEFAULT_MB = {4320: 750, 2160: 350, 1440: 180, 1080: 85, 720: 42, 480: 22, 360: 12, 240: 7, 144: 4}
 
-# Video metadata cache with 30-minute TTL to accelerate streaming and eliminate duplicate extraction latency
+# Video metadata cache with 30-minute TTL (stores pruned format metadata to cap RAM)
 _INFO_CACHE: Dict[str, Tuple[float, dict]] = {}
 _INFO_CACHE_LOCK = threading.Lock()
 _INFO_CACHE_TTL = 1800.0  # 30 minutes
+_SHARE_REDIRECT_CACHE: Dict[str, Tuple[float, str]] = {}
+
+
+def _resolve_instagram_share_redirect(clean: str) -> str:
+    """Resolve Instagram /share/reel/<token> or instagr.am redirects into canonical URLs."""
+    now = time.time()
+    with _INFO_CACHE_LOCK:
+        cached = _SHARE_REDIRECT_CACHE.get(clean)
+        if cached and (now - cached[0] < _INFO_CACHE_TTL):
+            return cached[1]
+    resolved = clean
+    try:
+        from curl_cffi import requests as cf_req
+        r = cf_req.get(clean, impersonate="chrome124", allow_redirects=True, timeout=8)
+        if r.url and ("/reel/" in r.url or "/p/" in r.url or "/tv/" in r.url) and "/share/" not in r.url:
+            resolved = r.url.split("?")[0].rstrip("/") + "/"
+    except Exception:
+        try:
+            req = urllib.request.Request(clean, headers={"User-Agent": _get_random_user_agent()})
+            with _safe_urlopen(req, timeout=8, is_remote=True) as resp:
+                final_url = resp.geturl()
+                if final_url and "/share/" not in final_url and ("/reel/" in final_url or "/p/" in final_url):
+                    resolved = final_url.split("?")[0].rstrip("/") + "/"
+        except Exception:
+            pass
+    with _INFO_CACHE_LOCK:
+        if len(_SHARE_REDIRECT_CACHE) > 200:
+            _SHARE_REDIRECT_CACHE.clear()
+        _SHARE_REDIRECT_CACHE[clean] = (now, resolved)
+    return resolved
 
 
 def _normalize_media_url(url_str: str) -> str:
     if not url_str:
         return ""
     clean = url_str.strip()
-    # Normalize Instagram URLs (handles /share/reel/, /share/p/, /share/r/, /reels/, /p/, /tv/, query params)
-    m_ig = re.search(r"instagram\.com/(?:[a-zA-Z0-9_\.]+/)?(?:reel|reels|p|tv|share/reel|share/p|share/r)/([A-Za-z0-9_-]+)", clean)
+    lower = clean.lower()
+    if "instagram.com/share/" in lower or "instagr.am/" in lower:
+        clean = _resolve_instagram_share_redirect(clean)
+        lower = clean.lower()
+
+    # Match Instagram direct post/reel/tv path segments (without mangling share tokens or usernames)
+    m_ig = re.search(
+        r"instagram\.com/(?:[a-zA-Z0-9_\.]+/)?(reel|reels|p|tv)/([A-Za-z0-9_-]+)",
+        clean,
+        re.IGNORECASE,
+    )
     if m_ig:
-        shortcode = m_ig.group(1)
-        if "reel" in clean.lower():
-            return f"https://www.instagram.com/reel/{shortcode}/"
-        return f"https://www.instagram.com/p/{shortcode}/"
+        kind = m_ig.group(1).lower()
+        shortcode = m_ig.group(2)
+        canonical_type = "reel" if kind in ("reel", "reels") else "p"
+        return f"https://www.instagram.com/{canonical_type}/{shortcode}/"
     return clean
 
 
@@ -556,6 +795,39 @@ def _canonical_key(url_str: str) -> str:
     if m_ig:
         return f"IG:{m_ig.group(1)}"
     return url_str.strip()
+
+
+def _prune_cached_info_dict(info_dict: dict) -> dict:
+    """Keep cache entries lightweight by stripping bloated unused extractor arrays."""
+    if not isinstance(info_dict, dict) or any(
+        k in info_dict for k in ("resolutions", "hd_pic", "yt_query", "avatar_hd", "pic_hd")
+    ):
+        return info_dict
+    pruned = {
+        "id": info_dict.get("id"),
+        "title": info_dict.get("title"),
+        "uploader": info_dict.get("uploader"),
+        "channel": info_dict.get("channel"),
+        "artist": info_dict.get("artist"),
+        "creator": info_dict.get("creator"),
+        "duration": info_dict.get("duration"),
+        "duration_string": info_dict.get("duration_string"),
+        "thumbnail": info_dict.get("thumbnail"),
+        "thumbnails": (info_dict.get("thumbnails") or [])[-3:],
+        "extractor_key": info_dict.get("extractor_key"),
+        "description": (info_dict.get("description") or "")[:300],
+    }
+    if info_dict.get("formats"):
+        pruned["formats"] = [
+            {
+                k: f.get(k)
+                for k in ("format_id", "url", "ext", "vcodec", "acodec", "height", "width", "tbr", "abr", "vbr", "filesize", "filesize_approx", "language", "format_note", "http_headers")
+                if f.get(k) is not None
+            }
+            for f in info_dict["formats"]
+            if f.get("url")
+        ]
+    return pruned
 
 
 def _get_cached_info(url_str: str, require_formats: bool = False, require_response: bool = False) -> Optional[dict]:
@@ -597,27 +869,29 @@ def _set_cached_info(url_str: str, info_dict: dict):
     is_resp = clean_k.startswith("RESP:") or "resolutions" in info_dict
     raw_target = clean_k[5:] if clean_k.startswith("RESP:") else clean_k
     canon_target = _canonical_key(raw_target)
+    stored = _prune_cached_info_dict(info_dict)
     with _INFO_CACHE_LOCK:
-        if len(_INFO_CACHE) > 500:
+        while len(_INFO_CACHE) > 250:
             oldest_k = min(_INFO_CACHE.keys(), key=lambda k: _INFO_CACHE[k][0])
             del _INFO_CACHE[oldest_k]
         if is_resp:
             resp_k = clean_k if clean_k.startswith("RESP:") else f"RESP:{clean_k}"
-            _INFO_CACHE[resp_k] = (now, info_dict)
+            _INFO_CACHE[resp_k] = (now, stored)
             if canon_target:
-                _INFO_CACHE[f"RESP:{canon_target}"] = (now, info_dict)
+                _INFO_CACHE[f"RESP:{canon_target}"] = (now, stored)
         else:
-            _INFO_CACHE[clean_k] = (now, info_dict)
+            _INFO_CACHE[clean_k] = (now, stored)
             if canon_target:
-                _INFO_CACHE[canon_target] = (now, info_dict)
+                _INFO_CACHE[canon_target] = (now, stored)
 
 
 def _safe_content_disposition(filename: str, ext: str) -> str:
-    import urllib.parse
-    clean_base = "".join(c for c in filename if c.isalnum() or c in (" ", "-", "_", ".", "(", ")")).strip()
-    ascii_name = "".join(c for c in clean_base if ord(c) < 128 and (c.isalnum() or c in (" ", "-", "_", ".", "(", ")"))).strip()
+    clean_base = "".join(c for c in (filename or "") if c.isalnum() or c in (" ", "-", "_", ".", "(", ")")).strip(" .")
+    ascii_name = "".join(c for c in clean_base if ord(c) < 128 and (c.isalnum() or c in (" ", "-", "_", ".", "(", ")"))).strip(" .")
     if not ascii_name:
         ascii_name = "media_stream"
+    if not clean_base:
+        clean_base = "media_stream"
     ascii_filename = f"{ascii_name[:60]}.{ext}"
     utf8_filename = urllib.parse.quote(f"{clean_base[:90]}.{ext}".encode("utf-8"))
     return f'attachment; filename="{ascii_filename}"; filename*=UTF-8\'\'{utf8_filename}'
@@ -711,7 +985,7 @@ def _format_video_duration(val) -> str:
 
 def _extract_urls(text: str) -> List[str]:
     """Extract and clean all valid http/https URLs from any text or block."""
-    raw_urls = re.findall(r"https?://[^\s,;\"'<>]+", text)
+    raw_urls = re.findall(r"https?://[^\s,;\"'<>]+", text or "")
     cleaned = []
     for u in raw_urls:
         u = u.rstrip(".,;)>]\"'")
@@ -720,27 +994,12 @@ def _extract_urls(text: str) -> List[str]:
     return cleaned
 
 
-def _is_remote_request(request: Request) -> bool:
-    """Accurately identify if the request originates from a remote/public client."""
-    if not request:
-        return False
-    cf_ip = request.headers.get("cf-connecting-ip")
-    host_hdr = request.headers.get("host", "").lower()
-    if cf_ip or "trycloudflare.com" in host_hdr:
-        return True
-    xff = request.headers.get("x-forwarded-for")
-    if xff:
-        first_ip = xff.split(",")[0].strip()
-        if first_ip not in ["127.0.0.1", "::1", "localhost"] and not first_ip.startswith("192.168.") and not first_ip.startswith("10."):
-            return True
-    client_ip = request.client.host if request.client else "127.0.0.1"
-    return client_ip not in ["127.0.0.1", "::1", "localhost"] and not client_ip.startswith("192.168.") and not client_ip.startswith("10.")
-
-
 def _create_task(url: str, fmt: str) -> str:
     """Create task record in thread-safe memory registry with LRU cleanup."""
     task_id = str(uuid.uuid4())
     start_ts = time.time()
+    fmt_l = (fmt or "best").lower()
+    is_audio = fmt_l in ("mp3", "m4a", "wav", "audio", "320k", "256k", "192k", "128k")
     with _lock:
         downloads[task_id] = {
             "task_id": task_id,
@@ -752,15 +1011,14 @@ def _create_task(url: str, fmt: str) -> str:
             "error": "",
             "url": url,
             "format": fmt,
-            "is_audio": fmt == "mp3",
+            "is_audio": is_audio,
             "start_ts": start_ts,
             "started_at": datetime.now().strftime("%H:%M:%S"),
             "elapsed_sec": 0.0,
             "elapsed_str": "0.0s",
         }
-        # In-Memory LRU Cleanup: If tasks exceed 300, safely prune oldest finished
         if len(downloads) > 300:
-            completed_keys = [k for k, v in downloads.items() if v.get("status") in ["done", "error", "cancelled"]]
+            completed_keys = [k for k, v in downloads.items() if v.get("status") in ("done", "error", "cancelled")]
             for k in completed_keys[:60]:
                 downloads.pop(k, None)
     return task_id
@@ -770,6 +1028,8 @@ def _run_task_worker(task_id: str, url: str, fmt: str, start_time: Optional[str]
     """Worker launcher executed inside thread pool."""
     with _lock:
         if task_id in downloads:
+            if downloads[task_id].get("status") == "cancelled":
+                return
             downloads[task_id]["status"] = "starting"
             downloads[task_id]["speed"] = "Connecting..."
             downloads[task_id]["start_ts"] = time.time()
@@ -781,7 +1041,7 @@ def _run_task_worker(task_id: str, url: str, fmt: str, start_time: Optional[str]
 
 def _finish_task(task_id: str, updates: dict):
     with _lock:
-        if task_id not in downloads:
+        if task_id not in downloads or downloads[task_id].get("status") == "cancelled":
             return
         start_ts = downloads[task_id].get("start_ts", time.time())
         elapsed = max(0.1, time.time() - start_ts)
@@ -794,21 +1054,34 @@ def _finish_task(task_id: str, updates: dict):
 
 
 # ──────────────────────────────────────────────────────────────
-# ENGINE 1: INSTAGRAM SPECIALIST (INSTALOADER PRO)
+# ENGINE 1: INSTAGRAM SPECIALIST (PER-TASK THREAD-SAFE INSTALOADER + YT-DLP)
 # ──────────────────────────────────────────────────────────────
-_insta_loader = instaloader.Instaloader(
-    dirname_pattern=str(DOWNLOAD_DIR),
-    filename_pattern="Instagram_{shortcode}_{date_utc}",
-    download_video_thumbnails=False,
-    download_geotags=False,
-    download_comments=False,
-    save_metadata=False,
-    post_metadata_txt_pattern="",
-)
+def _new_instaloader(target_dir: Path = DOWNLOAD_DIR) -> instaloader.Instaloader:
+    loader = instaloader.Instaloader(
+        dirname_pattern=str(target_dir),
+        filename_pattern="Instagram_{shortcode}_{date_utc}",
+        download_video_thumbnails=False,
+        download_geotags=False,
+        download_comments=False,
+        save_metadata=False,
+        post_metadata_txt_pattern="",
+    )
+    cookie_file = _get_cookie_file()
+    if cookie_file:
+        try:
+            import http.cookiejar
+            cj = http.cookiejar.MozillaCookieJar(cookie_file)
+            cj.load(ignore_discard=True, ignore_expires=True)
+            for cookie in cj:
+                if "instagram.com" in cookie.domain:
+                    loader.context._session.cookies.set(cookie.name, cookie.value, domain=cookie.domain)
+        except Exception:
+            pass
+    return loader
+
 
 def _get_instagram_shortcode(url: str) -> Optional[str]:
-    # Strictly match post/reel shortcodes: /p/<id>, /reel/<id>, /reels/<id>, /share/p/<id>, /share/reel/<id>, /share/r/<id>, /tv/<id>
-    match = re.search(r"instagram\.com/(?:[a-zA-Z0-9_\.]+/)?(?:p|reel|reels|tv|share/p|share/reel|share/r)/([A-Za-z0-9_-]+)", url)
+    match = re.search(r"instagram\.com/(?:[a-zA-Z0-9_\.]+/)?(?:p|reel|reels|tv|share/p|share/reel|share/r)/([A-Za-z0-9_-]+)", url, re.IGNORECASE)
     if match:
         return match.group(1)
     return None
@@ -817,18 +1090,20 @@ def _get_instagram_shortcode(url: str) -> Optional[str]:
 def _download_instagram(task_id: str, url: str, fmt: str):
     clean_url = _normalize_media_url(url)
     shortcode = _get_instagram_shortcode(clean_url) or "post"
-    downloads[task_id].update({
+    _update_task(task_id, {
         "status": "downloading",
         "progress": 20,
         "speed": "Instagram Engine",
         "eta": "Resolving media",
     })
+    task_dir = DOWNLOAD_DIR / f"task_{task_id[:12]}"
+    task_dir.mkdir(parents=True, exist_ok=True)
 
-    # Strategy 1: yt-dlp InstagramIE extractor (Handles Reels, Photos, and Multi-item Carousels)
+    # Strategy 1: yt-dlp with full _info_ydl_opts() (cookies, proxy, UA, JS runtime)
     try:
-        ydl = yt_dlp.YoutubeDL({'quiet': True, 'skip_download': True, 'no_warnings': True})
-        ie = yt_dlp.extractor.instagram.InstagramIE(ydl)
-        info = ie.extract(url)
+        ydl_opts = {**_info_ydl_opts(), "skip_download": True}
+        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+            info = ydl.extract_info(clean_url, download=False)
 
         post_id = info.get("id") or shortcode
         author = info.get("uploader") or info.get("channel") or "instagram"
@@ -836,19 +1111,16 @@ def _download_instagram(task_id: str, url: str, fmt: str):
         entries = info.get("entries") or [info]
         total_items = len(entries)
 
-        # 1. Thumbnail requested
         if fmt == "thumbnail":
             first_entry = entries[0]
             thumbs = first_entry.get("thumbnails", [])
             thumb_url = thumbs[-1]["url"] if thumbs else (info.get("thumbnail") or "")
             if not thumb_url:
                 raise Exception("Cover photo not available")
-            
             cover_path = DOWNLOAD_DIR / f"Instagram_{post_id}_Cover.jpg"
-            req = urllib.request.Request(thumb_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp, open(cover_path, "wb") as f:
+            req = urllib.request.Request(thumb_url, headers={"User-Agent": _get_random_user_agent()})
+            with _safe_urlopen(req, timeout=15) as resp, open(cover_path, "wb") as f:
                 f.write(resp.read())
-            
             _finish_task(task_id, {
                 "filename": cover_path.name,
                 "file_path": str(cover_path),
@@ -859,53 +1131,20 @@ def _download_instagram(task_id: str, url: str, fmt: str):
             })
             return
 
-        # 2. Single Video / Reel
         if total_items == 1 and entries[0].get("formats"):
-            best_fmt = entries[0]["formats"][-1]
-            vid_url = best_fmt["url"]
-            ext = best_fmt.get("ext", "mp4")
-            raw_file = DOWNLOAD_DIR / f"Instagram_{post_id}.{ext}"
-
-            downloads[task_id].update({"progress": 45, "speed": "Streaming video..."})
-            req = urllib.request.Request(vid_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=25) as resp, open(raw_file, "wb") as f:
-                f.write(resp.read())
-
-            if fmt == "mp3" and _FFMPEG_PATH:
-                downloads[task_id].update({"progress": 85, "speed": "Extracting 320kbps MP3..."})
-                mp3_path = raw_file.with_suffix(".mp3")
-                cmd = [_FFMPEG_PATH, "-y", "-i", str(raw_file), "-vn", "-b:a", "320k", str(mp3_path)]
-                subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                if mp3_path.exists():
-                    try:
-                        raw_file.unlink()
-                    except Exception:
-                        pass
-                    raw_file = mp3_path
-
-            _finish_task(task_id, {
-                "filename": raw_file.name,
-                "file_path": str(raw_file),
-                "size_str": _format_size(raw_file.stat().st_size),
-                "is_audio": raw_file.suffix.lower() == ".mp3",
-                "title": title,
-                "thumbnail": entries[0].get("thumbnails", [{}])[-1].get("url", ""),
-            })
+            _download_ytdlp(task_id, clean_url, fmt)
             return
 
-        # 3. Single Photo
         if total_items == 1 and not entries[0].get("formats"):
             thumbs = entries[0].get("thumbnails", [])
             if not thumbs:
                 raise Exception("No photo stream available")
             img_url = thumbs[-1]["url"]
             out_file = DOWNLOAD_DIR / f"Instagram_{post_id}.jpg"
-
-            downloads[task_id].update({"progress": 50, "speed": "Downloading HD photo..."})
-            req = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp, open(out_file, "wb") as f:
+            _update_task(task_id, {"progress": 50, "speed": "Downloading HD photo..."})
+            req = urllib.request.Request(img_url, headers={"User-Agent": _get_random_user_agent()})
+            with _safe_urlopen(req, timeout=15) as resp, open(out_file, "wb") as f:
                 f.write(resp.read())
-
             _finish_task(task_id, {
                 "filename": out_file.name,
                 "file_path": str(out_file),
@@ -916,14 +1155,13 @@ def _download_instagram(task_id: str, url: str, fmt: str):
             })
             return
 
-        # 4. Multi-item Carousel (multiple photos / videos)
+        # Multi-item Carousel
         saved_files = []
         for i, entry in enumerate(entries, 1):
+            if _is_task_cancelled(task_id):
+                raise Exception("Download cancelled by user")
             pct = 25 + int((i / total_items) * 60)
-            downloads[task_id].update({
-                "progress": pct,
-                "speed": f"Saving item {i} of {total_items}...",
-            })
+            _update_task(task_id, {"progress": pct, "speed": f"Saving item {i} of {total_items}..."})
             fmts = entry.get("formats", [])
             thumbs = entry.get("thumbnails", [])
             if fmts:
@@ -934,22 +1172,21 @@ def _download_instagram(task_id: str, url: str, fmt: str):
                 ext = "jpg"
             else:
                 continue
-
-            item_path = DOWNLOAD_DIR / f"Instagram_{post_id}_{i}.{ext}"
-            req = urllib.request.Request(media_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=20) as resp, open(item_path, "wb") as f:
+            item_path = task_dir / f"Instagram_{post_id}_{i}.{ext}"
+            req = urllib.request.Request(media_url, headers={"User-Agent": _get_random_user_agent()})
+            with _safe_urlopen(req, timeout=20) as resp, open(item_path, "wb") as f:
                 f.write(resp.read())
             saved_files.append(item_path)
 
         if not saved_files:
             raise Exception("No carousel media items could be saved")
 
-        # Create zip package
         zip_path = DOWNLOAD_DIR / f"Instagram_{post_id}_Carousel.zip"
-        downloads[task_id].update({"progress": 92, "speed": "Packaging carousel ZIP..."})
+        _update_task(task_id, {"progress": 92, "speed": "Packaging carousel ZIP..."})
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
             for sf in saved_files:
                 zf.write(sf, arcname=sf.name)
+        shutil.rmtree(task_dir, ignore_errors=True)
 
         _finish_task(task_id, {
             "filename": zip_path.name,
@@ -962,20 +1199,28 @@ def _download_instagram(task_id: str, url: str, fmt: str):
         return
 
     except Exception as e_ie:
-        # Strategy 2: Instaloader Pro fallback
+        # Strategy 2: Per-task isolated Instaloader Pro fallback
         try:
-            if not shortcode:
+            if not shortcode or _is_task_cancelled(task_id):
                 raise e_ie
-            post = instaloader.Post.from_shortcode(_insta_loader.context, shortcode)
+            loader = _new_instaloader(task_dir)
+            post = instaloader.Post.from_shortcode(loader.context, shortcode)
             owner = post.owner_username or "user"
-            before_files = set(DOWNLOAD_DIR.glob("*"))
-            _insta_loader.download_post(post, target=f"Instagram_{shortcode}")
-            after_files = set(DOWNLOAD_DIR.glob("*"))
-            new_files = [f for f in (after_files - before_files) if f.is_file() and not f.name.endswith(".json.xz")]
-            if not new_files:
-                new_files = [f for f in DOWNLOAD_DIR.glob(f"*{shortcode}*") if f.is_file() and not f.name.endswith(".json.xz")]
+            loader.download_post(post, target=task_dir.name)
+            new_files = [f for f in task_dir.iterdir() if f.is_file() and not f.name.endswith(".json.xz") and not f.name.endswith(".txt")]
             if new_files:
-                chosen = new_files[0]
+                if len(new_files) > 1:
+                    zip_path = DOWNLOAD_DIR / f"Instagram_{shortcode}_Carousel.zip"
+                    with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
+                        for nf in new_files:
+                            zf.write(nf, arcname=nf.name)
+                    shutil.rmtree(task_dir, ignore_errors=True)
+                    chosen = zip_path
+                else:
+                    dest = DOWNLOAD_DIR / new_files[0].name
+                    shutil.move(str(new_files[0]), str(dest))
+                    shutil.rmtree(task_dir, ignore_errors=True)
+                    chosen = dest
                 _finish_task(task_id, {
                     "filename": chosen.name,
                     "file_path": str(chosen),
@@ -986,47 +1231,76 @@ def _download_instagram(task_id: str, url: str, fmt: str):
                 })
                 return
         except Exception:
-            pass
+            shutil.rmtree(task_dir, ignore_errors=True)
 
-        # If it was an InstagramIE issue, raise clean actionable message
-        err_msg = str(e_ie).replace("ERROR: ", "").replace("[Instagram] ", "")
-        raise Exception(f"Instagram: {err_msg}")
+        raise Exception(_clean_error_message(str(e_ie), clean_url))
 
 
 # ──────────────────────────────────────────────────────────────
-# ENGINE 2: SPOTIFY ENGINE (SPOTIFY OEMBED + YOUTUBE MUSIC)
+# ENGINE 2: SPOTIFY ENGINE (SPOTIFY METADATA + YOUTUBE AUDIO)
 # ──────────────────────────────────────────────────────────────
-def _download_spotify(task_id: str, url: str, fmt: str):
-    downloads[task_id].update({"status": "downloading", "progress": 15, "speed": "Spotify Engine", "eta": ""})
+def _fetch_spotify_metadata(url: str) -> dict:
     clean_url = re.sub(r"\?.*$", "", url.strip())
+    cached = _get_cached_info(f"SP:{clean_url}")
+    if cached and cached.get("title") and cached.get("yt_query"):
+        return cached
+
     track_title = "Spotify Song"
+    artist_name = ""
     thumb = ""
     try:
         encoded_url = urllib.parse.quote(clean_url, safe=":/")
-        req = urllib.request.Request(f"https://open.spotify.com/oembed?url={encoded_url}", headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        req = urllib.request.Request(f"https://open.spotify.com/oembed?url={encoded_url}", headers={"User-Agent": _get_random_user_agent()})
+        with _safe_urlopen(req, timeout=6) as resp:
             sdata = json.loads(resp.read().decode())
-            track_title = sdata.get("title") or "Spotify Song"
+            track_title = sdata.get("title") or track_title
             thumb = sdata.get("thumbnail_url") or ""
+            artist_name = sdata.get("author_name") or ""
     except Exception:
+        pass
+
+    # Extract artist from Spotify og:description ("Artist · Song · Year" / "Listen to X by Y") if oEmbed omits author
+    if not artist_name or track_title == "Spotify Song":
         try:
-            req2 = urllib.request.Request(clean_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
-            with urllib.request.urlopen(req2, timeout=6) as r2:
+            req2 = urllib.request.Request(clean_url, headers={"User-Agent": _get_random_user_agent()})
+            with _safe_urlopen(req2, timeout=6) as r2:
                 html = r2.read().decode(errors="ignore")
-                m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
-                if m:
-                    track_title = m.group(1)
+                m_t = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+                if m_t and track_title == "Spotify Song":
+                    track_title = m_t.group(1)
+                m_d = re.search(r'<meta property="og:description" content="([^"]+)"', html)
+                if m_d and not artist_name:
+                    desc = m_d.group(1)
+                    if "·" in desc:
+                        artist_name = desc.split("·")[0].strip()
                 m_img = re.search(r'<meta property="og:image" content="([^"]+)"', html)
-                if m_img:
+                if m_img and not thumb:
                     thumb = m_img.group(1)
         except Exception:
             pass
 
+    query_str = f"{track_title} {artist_name}".strip()
+    meta = {
+        "title": track_title,
+        "artist": artist_name or "Spotify",
+        "thumbnail": thumb,
+        "yt_query": f"ytsearch1:{query_str} audio",
+    }
+    _set_cached_info(f"SP:{clean_url}", meta)
+    return meta
+
+
+def _download_spotify(task_id: str, url: str, fmt: str):
+    _update_task(task_id, {"status": "downloading", "progress": 15, "speed": "Spotify Engine", "eta": ""})
+    meta = _fetch_spotify_metadata(url)
+    track_title = meta["title"]
+    thumb = meta["thumbnail"]
+
     if fmt == "thumbnail" and thumb:
         safe_name = _clean_filename(track_title)
         img_path = DOWNLOAD_DIR / f"{safe_name}_Cover.jpg"
-        req_img = urllib.request.Request(thumb, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req_img, timeout=10) as r_img, open(img_path, "wb") as f_img:
+        req_img = urllib.request.Request(thumb, headers={"User-Agent": _get_random_user_agent()})
+        with _safe_urlopen(req_img, timeout=10) as r_img, open(img_path, "wb") as f_img:
             f_img.write(r_img.read())
         _finish_task(task_id, {
             "filename": img_path.name,
@@ -1038,21 +1312,51 @@ def _download_spotify(task_id: str, url: str, fmt: str):
         })
         return
 
-    # Download 320kbps MP3 via ytsearch pipeline
-    _download_ytdlp(task_id, f"ytsearch1:{track_title} audio", "mp3")
+    fmt_clean = fmt if fmt in ("mp3", "m4a", "wav", "320k", "256k", "192k", "128k") else "mp3"
+    _download_ytdlp(task_id, meta["yt_query"], fmt_clean, display_title_override=f"{track_title} - {meta['artist']}", embed_thumb=True)
 
 
 # ──────────────────────────────────────────────────────────────
-# ENGINE 3: DIRECT STREAM ENGINE (HTTP CHUNKS)
+# ENGINE 3: DIRECT STREAM & PINTEREST FALLBACK ENGINE
 # ──────────────────────────────────────────────────────────────
+def _fetch_pinterest_media(url: str) -> Optional[dict]:
+    """Extract direct HD video or original image from Pinterest pins when yt-dlp has no video formats."""
+    try:
+        from curl_cffi import requests as cf_req
+        r = cf_req.get(url, impersonate="chrome124", allow_redirects=True, timeout=10)
+        html = r.text
+    except Exception:
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": _get_random_user_agent()})
+            with _safe_urlopen(req, timeout=10) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
+        except Exception:
+            return None
+
+    m_title = re.search(r'<meta property="og:title" content="([^"]+)"', html)
+    title = (m_title.group(1) if m_title else "Pinterest Media").strip()
+    vids = re.findall(r'https://v[0-9]*\.pinimg\.com/[^"\'\s<>]+\.mp4', html)
+    imgs = [u for u in re.findall(r'https://i\.pinimg\.com/originals/[^"\'\s<>)]+\.(?:jpg|jpeg|png|webp|gif)', html, re.IGNORECASE)]
+    if not imgs:
+        imgs = [u for u in re.findall(r'<meta property="og:image" content="([^"]+)"', html)]
+
+    if vids:
+        return {"type": "video", "url": vids[0], "title": title, "thumbnail": imgs[0] if imgs else "", "ext": "mp4"}
+    if imgs:
+        ext = imgs[0].split("?")[0].split(".")[-1].lower()
+        if ext not in ("jpg", "jpeg", "png", "webp", "gif"):
+            ext = "jpg"
+        return {"type": "image", "url": imgs[0], "title": title, "thumbnail": imgs[0], "ext": ext}
+    return None
+
+
 def _download_direct_stream(task_id: str, url: str, fmt: str):
-    downloads[task_id].update({"status": "downloading", "progress": 5, "speed": "Direct Stream", "eta": ""})
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    
-    with urllib.request.urlopen(req, timeout=15) as resp:
-        total_size = int(resp.headers.get("Content-Length", 0))
-        # Derive filename from URL
-        url_path = url.split("?")[0].split("#")[0]
+    _update_task(task_id, {"status": "downloading", "progress": 5, "speed": "Direct Stream", "eta": ""})
+    req = urllib.request.Request(url, headers={"User-Agent": _get_random_user_agent()})
+
+    with _safe_urlopen(req, timeout=20, is_remote=True) as resp:
+        total_size = int(resp.headers.get("Content-Length") or 0)
+        url_path = urllib.parse.urlparse(url).path
         base_name = os.path.basename(url_path) or f"download_{uuid.uuid4().hex[:6]}.mp4"
         out_path = DOWNLOAD_DIR / _clean_filename(base_name)
 
@@ -1060,14 +1364,16 @@ def _download_direct_stream(task_id: str, url: str, fmt: str):
         chunk_size = 64 * 1024
         with open(out_path, "wb") as f:
             while True:
+                if _is_task_cancelled(task_id):
+                    raise Exception("Download cancelled by user")
                 chunk = resp.read(chunk_size)
                 if not chunk:
                     break
                 f.write(chunk)
                 downloaded += len(chunk)
-                pct = int(downloaded / total_size * 100) if total_size else 50
-                downloads[task_id].update({
-                    "progress": pct,
+                pct = int(downloaded / total_size * 100) if total_size > 0 else 50
+                _update_task(task_id, {
+                    "progress": min(99, pct),
                     "downloaded_bytes": downloaded,
                     "total_bytes": total_size,
                     "downloaded_str": _format_size(downloaded),
@@ -1079,7 +1385,7 @@ def _download_direct_stream(task_id: str, url: str, fmt: str):
         "filename": out_path.name,
         "file_path": str(out_path),
         "size_str": _format_size(out_path.stat().st_size),
-        "is_audio": out_path.suffix.lower() in [".mp3", ".wav", ".m4a", ".aac"],
+        "is_audio": out_path.suffix.lower() in (".mp3", ".wav", ".m4a", ".aac"),
         "title": out_path.name,
         "thumbnail": "",
     })
@@ -1104,11 +1410,11 @@ def _fetch_youtube_post(post_id: str) -> Optional[dict]:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with _safe_urlopen(req, timeout=12) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
 
         m = re.search(r"var ytInitialData\s*=\s*({.+?});</script>", html)
@@ -1167,7 +1473,7 @@ def _fetch_youtube_post(post_id: str) -> Optional[dict]:
 
 
 def _download_youtube_post(task_id: str, post_id: str, fmt: str):
-    downloads[task_id].update({"status": "downloading", "progress": 25, "speed": "YouTube Post", "eta": "Fetching HD Media"})
+    _update_task(task_id, {"status": "downloading", "progress": 25, "speed": "YouTube Post", "eta": "Fetching HD Media"})
     data = _fetch_youtube_post(post_id)
     if not data:
         raise Exception("Could not find YouTube community post or media")
@@ -1196,13 +1502,15 @@ def _download_youtube_post(task_id: str, post_id: str, fmt: str):
         img_url = images[0]
         ext = "jpg"
         out_path = DOWNLOAD_DIR / f"YouTube_{author}_{post_id}_Post.{ext}"
-        req = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        req = urllib.request.Request(img_url, headers={"User-Agent": _get_random_user_agent()})
+        with _safe_urlopen(req, timeout=15) as resp:
             content_type = resp.headers.get("Content-Type", "")
             if "png" in content_type:
                 out_path = out_path.with_suffix(".png")
             elif "gif" in content_type:
                 out_path = out_path.with_suffix(".gif")
+            elif "webp" in content_type:
+                out_path = out_path.with_suffix(".webp")
             with open(out_path, "wb") as f:
                 f.write(resp.read())
 
@@ -1216,15 +1524,14 @@ def _download_youtube_post(task_id: str, post_id: str, fmt: str):
         })
         return
 
-    # Multi-image carousel
-    downloads[task_id].update({"status": "downloading", "progress": 40, "speed": "Packaging ZIP"})
+    _update_task(task_id, {"status": "downloading", "progress": 40, "speed": "Packaging ZIP"})
     zip_path = DOWNLOAD_DIR / f"YouTube_{author}_{post_id}_Post.zip"
     saved_items = []
 
     for idx, img_url in enumerate(images, 1):
         try:
-            req = urllib.request.Request(img_url, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            req = urllib.request.Request(img_url, headers={"User-Agent": _get_random_user_agent()})
+            with _safe_urlopen(req, timeout=15) as resp:
                 content_type = resp.headers.get("Content-Type", "")
                 ext = "png" if "png" in content_type else ("gif" if "gif" in content_type else "jpg")
                 saved_items.append((f"Post_Image_{idx:02d}.{ext}", resp.read()))
@@ -1254,12 +1561,13 @@ def _download_youtube_post(task_id: str, post_id: str, fmt: str):
 # ENGINE 6: YOUTUBE CHANNEL BRANDING (AVATAR & BANNER)
 # ──────────────────────────────────────────────────────────────
 def _extract_youtube_channel_handle(url: str) -> Optional[str]:
-    if any(k in url for k in ["/watch", "/shorts", "/post/", "lb="]):
+    lower = url.lower()
+    if any(k in lower for k in ["/watch", "/shorts", "/post/", "lb=", "/playlist", "/videos", "/streams", "/community", "/featured", "/about"]):
         return None
-    m = re.search(r"youtube\.com/(@[a-zA-Z0-9_\-\.]+)", url)
+    m = re.search(r"youtube\.com/(@[a-zA-Z0-9_\-\.]+)$", url.split("?")[0].rstrip("/"))
     if m:
         return m.group(1)
-    m = re.search(r"youtube\.com/channel/(UC[a-zA-Z0-9_\-]+)", url)
+    m = re.search(r"youtube\.com/channel/(UC[a-zA-Z0-9_\-]+)$", url.split("?")[0].rstrip("/"))
     if m:
         return m.group(1)
     return None
@@ -1271,11 +1579,11 @@ def _fetch_youtube_channel(handle: str) -> Optional[dict]:
         req = urllib.request.Request(
             url,
             headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "Accept-Language": "en-US,en;q=0.9",
             },
         )
-        with urllib.request.urlopen(req, timeout=12) as resp:
+        with _safe_urlopen(req, timeout=12) as resp:
             html = resp.read().decode("utf-8", errors="ignore")
 
         title_m = re.search(r'<meta property="og:title" content="([^"]+)"', html)
@@ -1308,7 +1616,7 @@ def _fetch_youtube_channel(handle: str) -> Optional[dict]:
 
 
 def _download_youtube_channel(task_id: str, handle: str, fmt: str):
-    downloads[task_id].update({"status": "downloading", "progress": 25, "speed": "Channel Art", "eta": "Fetching Ultra HD"})
+    _update_task(task_id, {"status": "downloading", "progress": 25, "speed": "Channel Art", "eta": "Fetching Ultra HD"})
     data = _fetch_youtube_channel(handle)
     if not data:
         raise Exception(f"Could not load channel branding for {handle}")
@@ -1319,8 +1627,8 @@ def _download_youtube_channel(task_id: str, handle: str, fmt: str):
 
     if fmt == "banner" and banner_url:
         out_path = DOWNLOAD_DIR / f"YouTube_{safe_title}_Banner_HD.jpg"
-        req = urllib.request.Request(banner_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
+        req = urllib.request.Request(banner_url, headers={"User-Agent": _get_random_user_agent()})
+        with _safe_urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
             f.write(resp.read())
         _finish_task(task_id, {
             "filename": out_path.name,
@@ -1332,10 +1640,10 @@ def _download_youtube_channel(task_id: str, handle: str, fmt: str):
         })
         return
 
-    if fmt in ["avatar", "thumbnail"] and avatar_url:
+    if fmt in ("avatar", "thumbnail", "channel avatar (dp hd)") and avatar_url:
         out_path = DOWNLOAD_DIR / f"YouTube_{safe_title}_Avatar_HD.jpg"
-        req = urllib.request.Request(avatar_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
+        req = urllib.request.Request(avatar_url, headers={"User-Agent": _get_random_user_agent()})
+        with _safe_urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
             f.write(resp.read())
         _finish_task(task_id, {
             "filename": out_path.name,
@@ -1347,12 +1655,11 @@ def _download_youtube_channel(task_id: str, handle: str, fmt: str):
         })
         return
 
-    # fmt == "best" -> Both in a ZIP bundle
     if avatar_url and banner_url:
         zip_path = DOWNLOAD_DIR / f"YouTube_{safe_title}_Branding_HD.zip"
-        req_av = urllib.request.Request(avatar_url, headers={"User-Agent": "Mozilla/5.0"})
-        req_bn = urllib.request.Request(banner_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req_av, timeout=15) as r1, urllib.request.urlopen(req_bn, timeout=15) as r2:
+        req_av = urllib.request.Request(avatar_url, headers={"User-Agent": _get_random_user_agent()})
+        req_bn = urllib.request.Request(banner_url, headers={"User-Agent": _get_random_user_agent()})
+        with _safe_urlopen(req_av, timeout=15) as r1, _safe_urlopen(req_bn, timeout=15) as r2:
             av_bytes = r1.read()
             bn_bytes = r2.read()
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as z:
@@ -1368,8 +1675,8 @@ def _download_youtube_channel(task_id: str, handle: str, fmt: str):
         })
     elif avatar_url:
         out_path = DOWNLOAD_DIR / f"YouTube_{safe_title}_Avatar_HD.jpg"
-        req = urllib.request.Request(avatar_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
+        req = urllib.request.Request(avatar_url, headers={"User-Agent": _get_random_user_agent()})
+        with _safe_urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
             f.write(resp.read())
         _finish_task(task_id, {
             "filename": out_path.name,
@@ -1393,19 +1700,23 @@ def _extract_instagram_username(url: str) -> Optional[str]:
     m = re.search(r"(?:https?://)?(?:www\.)?instagram\.com/([a-zA-Z0-9_\.]+)/?", url)
     if m:
         cand = m.group(1).lower()
-        if cand not in ["p", "reel", "reels", "stories", "tv", "explore", "direct", "accounts"]:
+        if cand not in ["p", "reel", "reels", "stories", "tv", "explore", "direct", "accounts", "share", "s", "highlights", "login"]:
             return cand
     return None
 
 
 def _fetch_instagram_profile(username: str) -> Optional[dict]:
+    cached = _get_cached_info(f"IG_USER:{username.lower()}")
+    if cached and cached.get("hd_pic"):
+        return cached
     try:
-        profile = instaloader.Profile.from_username(_insta_loader.context, username)
+        loader = _new_instaloader()
+        profile = instaloader.Profile.from_username(loader.context, username)
         hd_pic = profile._node.get("profile_pic_url_hd") or profile.profile_pic_url
         followers_cnt = profile.followers
         f_str = f"{followers_cnt / 1_000_000:.1f}M" if followers_cnt >= 1_000_000 else (f"{followers_cnt / 1_000:.1f}K" if followers_cnt >= 1_000 else str(followers_cnt))
         verified_str = "Verified Profile" if profile.is_verified else "Instagram Profile"
-        return {
+        res = {
             "username": profile.username,
             "full_name": profile.full_name or profile.username,
             "hd_pic": hd_pic,
@@ -1413,21 +1724,29 @@ def _fetch_instagram_profile(username: str) -> Optional[dict]:
             "verified_str": verified_str,
             "bio": profile.biography or "",
         }
+        _set_cached_info(f"IG_USER:{username.lower()}", res)
+        return res
     except Exception:
         return None
 
 
 def _download_instagram_dp(task_id: str, username: str, fmt: str):
-    downloads[task_id].update({"status": "downloading", "progress": 25, "speed": "Instagram DP", "eta": "Fetching HD Avatar"})
+    _update_task(task_id, {"status": "downloading", "progress": 25, "speed": "Instagram DP", "eta": "Fetching HD Avatar"})
     data = _fetch_instagram_profile(username)
     if not data or not data.get("hd_pic"):
         raise Exception(f"Could not load Instagram profile picture for @{username}")
 
     hd_url = data["hd_pic"]
-    out_path = DOWNLOAD_DIR / f"Instagram_{username}_DP.jpg"
-    req = urllib.request.Request(hd_url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
-        f.write(resp.read())
+    out_path = DOWNLOAD_DIR / f"Instagram_{_clean_filename(username)}_DP.jpg"
+    try:
+        from curl_cffi import requests as cf_req
+        r = cf_req.get(hd_url, impersonate="chrome124", headers={"Referer": "https://www.instagram.com/"}, timeout=15)
+        r.raise_for_status()
+        out_path.write_bytes(r.content)
+    except Exception:
+        req = urllib.request.Request(hd_url, headers={"User-Agent": _get_random_user_agent(), "Referer": "https://www.instagram.com/"})
+        with _safe_urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
+            f.write(resp.read())
 
     _finish_task(task_id, {
         "filename": out_path.name,
@@ -1444,51 +1763,58 @@ def _download_instagram_dp(task_id: str, username: str, fmt: str):
 # ──────────────────────────────────────────────────────────────
 def _extract_twitter_username(url: str) -> Optional[str]:
     url = url.strip()
-    m = re.search(r"(?:https?://)?(?:www\.)?(?:twitter|x)\.com/([a-zA-Z0-9_]+)/?", url)
+    m = re.search(r"(?:https?://)?(?:www\.|mobile\.)?(?:twitter|x)\.com/([a-zA-Z0-9_]+)/?", url)
     if m:
         cand = m.group(1).lower()
-        if cand not in ["home", "explore", "notifications", "messages", "search", "i", "settings"]:
+        if cand not in ["home", "explore", "notifications", "messages", "search", "i", "settings", "intent", "hashtag", "compose", "login", "share"]:
             return cand
     return None
 
 
 def _fetch_twitter_profile(username: str) -> Optional[dict]:
+    cached = _get_cached_info(f"TW_USER:{username.lower()}")
+    if cached and cached.get("pic_hd"):
+        return cached
     try:
         url = f"https://x.com/{username}"
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=8) as resp:
-            html = resp.read().decode("utf-8", errors="ignore")
+        html = ""
+        try:
+            from curl_cffi import requests as cf_req
+            r = cf_req.get(url, impersonate="chrome124", timeout=8)
+            html = r.text
+        except Exception:
+            req = urllib.request.Request(
+                url,
+                headers={
+                    "User-Agent": _get_random_user_agent(),
+                    "Accept-Language": "en-US,en;q=0.9",
+                },
+            )
+            with _safe_urlopen(req, timeout=8) as resp:
+                html = resp.read().decode("utf-8", errors="ignore")
 
         m = re.findall(r'https://pbs\.twimg\.com/profile_images/[^\s"\'\\]+', html)
         if not m:
             return None
         pic_hd = re.sub(r"_(?:normal|200x200|mini|reasonably_small)\.", ".", m[0])
-        return {
-            "username": username,
-            "name": username,
-            "pic_hd": pic_hd,
-        }
+        res = {"username": username, "name": username, "pic_hd": pic_hd}
+        _set_cached_info(f"TW_USER:{username.lower()}", res)
+        return res
     except Exception:
         return None
 
 
 def _download_twitter_dp(task_id: str, username: str, fmt: str):
-    downloads[task_id].update({"status": "downloading", "progress": 25, "speed": "Twitter DP", "eta": "Fetching HD Avatar"})
+    _update_task(task_id, {"status": "downloading", "progress": 25, "speed": "Twitter DP", "eta": "Fetching HD Avatar"})
     data = _fetch_twitter_profile(username)
     if not data or not data.get("pic_hd"):
         raise Exception(f"Could not load Twitter / X profile picture for @{username}")
 
     pic_url = data["pic_hd"]
     ext = "png" if ".png" in pic_url else "jpg"
-    out_path = DOWNLOAD_DIR / f"Twitter_{username}_DP.{ext}"
-    req = urllib.request.Request(pic_url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
+    out_path = DOWNLOAD_DIR / f"Twitter_{_clean_filename(username)}_DP.{ext}"
+    req = urllib.request.Request(pic_url, headers={"User-Agent": _get_random_user_agent()})
+    with _safe_urlopen(req, timeout=15) as resp, open(out_path, "wb") as f:
         f.write(resp.read())
 
     _finish_task(task_id, {
@@ -1504,23 +1830,29 @@ def _download_twitter_dp(task_id: str, username: str, fmt: str):
 # ──────────────────────────────────────────────────────────────
 # ENGINE 4: YT-DLP CORE ENGINE (YOUTUBE, SHORTS, TWITTER, TIKTOK)
 # ──────────────────────────────────────────────────────────────
-def _base_ydl_opts(outtmpl: str, hooks: list) -> dict:
-    js_runtimes = {"node": {"path": _NODE_PATH}} if _NODE_PATH else {}
-    cookie_file = _get_cookie_file()
-    proxy_url = _get_proxy_url()
-    ua = _get_random_user_agent()
-
-    yt_extractor_args = {}
+def _build_yt_extractor_args() -> dict:
+    yt_args = {}
     po_token = os.environ.get("YOUTUBE_PO_TOKEN") or os.environ.get("PO_TOKEN")
     visitor_data = os.environ.get("VISITOR_DATA")
     if po_token:
-        yt_extractor_args["po_token"] = [f"web+{po_token}"] if not visitor_data else [f"web+{po_token}+{visitor_data}"]
+        yt_args["po_token"] = [f"web+{po_token}"] if not visitor_data else [f"web+{po_token}+{visitor_data}"]
+    return yt_args
+
+
+def _base_ydl_opts(outtmpl: str, hooks: list, allow_aria2c: bool = True) -> dict:
+    js_runtimes = _get_js_runtimes()
+    cookie_file = _get_cookie_file()
+    proxy_url = _get_proxy_url()
+    ua = _get_random_user_agent()
+    yt_extractor_args = _build_yt_extractor_args()
 
     opts = {
         "outtmpl": outtmpl,
         "progress_hooks": hooks,
         "quiet": True,
         "no_warnings": True,
+        "noplaylist": True,
+        "color": "no_color",
         "ignoreerrors": False,
         "merge_output_format": "mp4",
         "keepvideo": False,
@@ -1532,33 +1864,32 @@ def _base_ydl_opts(outtmpl: str, hooks: list) -> dict:
             "Accept-Language": "en-US,en;q=0.9",
             "Sec-Fetch-Mode": "navigate",
         },
-        # High-Speed Multi-Threaded Fragment & Chunk Acceleration
-        "concurrent_fragment_downloads": 8,  # 8 parallel fragments (DASH/HLS line-rate saturation)
-        "http_chunk_size": 10485760,         # 10MB chunk range requests (prevents YouTube throttling dips)
-        "buffersize": 1024 * 1024,           # 1MB socket buffer (prevents TCP pipeline stalls)
-        "throttled_rate": 100 * 1024,        # Auto-drop and reconnect if YouTube CDN throttles below 100KB/s
-        "retries": 15,
-        "fragment_retries": 15,
+        "concurrent_fragment_downloads": 8,
+        "http_chunk_size": 10485760,
+        "buffersize": 1024 * 1024,
+        "throttled_rate": 100 * 1024,
+        "retries": 10,
+        "fragment_retries": 10,
         "socket_timeout": 20,
     }
 
+    if yt_extractor_args:
+        opts["extractor_args"] = {"youtube": yt_extractor_args}
     if _FFMPEG_PATH:
         opts["ffmpeg_location"] = _FFMPEG_PATH
-
     if cookie_file:
         opts["cookiefile"] = cookie_file
-
     if proxy_url:
         opts["proxy"] = proxy_url
 
-    if _ARIA2C_PATH:
+    if allow_aria2c and _ARIA2C_PATH:
         aria_args = [
-            "-x", "16",                    # 16 connections per server
-            "-s", "16",                    # split file into 16 parts
-            "-k", "1M",                    # 1MB minimum segment size
-            "--file-allocation=none",      # instant allocation
-            "--retry-wait=2",              # 2s retry wait
-            "--max-tries=5",               # up to 5 attempts
+            "-x", "16",
+            "-s", "16",
+            "-k", "1M",
+            "--file-allocation=none",
+            "--retry-wait=2",
+            "--max-tries=5",
             "--console-log-level=warn",
             "--summary-interval=0",
         ]
@@ -1571,21 +1902,17 @@ def _base_ydl_opts(outtmpl: str, hooks: list) -> dict:
 
 
 def _info_ydl_opts() -> dict:
-    js_runtimes = {"node": {"path": _NODE_PATH}} if _NODE_PATH else {}
+    js_runtimes = _get_js_runtimes()
     cookie_file = _get_cookie_file()
     proxy_url = _get_proxy_url()
     ua = _get_random_user_agent()
-
-    yt_extractor_args = {}
-    po_token = os.environ.get("YOUTUBE_PO_TOKEN") or os.environ.get("PO_TOKEN")
-    visitor_data = os.environ.get("VISITOR_DATA")
-    if po_token:
-        yt_extractor_args["po_token"] = [f"web+{po_token}"] if not visitor_data else [f"web+{po_token}+{visitor_data}"]
+    yt_extractor_args = _build_yt_extractor_args()
 
     opts = {
         "quiet": True,
         "no_warnings": True,
         "noplaylist": True,
+        "color": "no_color",
         "skip_download": True,
         "youtube_include_dash_manifest": True,
         "youtube_include_hls_manifest": True,
@@ -1600,64 +1927,80 @@ def _info_ydl_opts() -> dict:
         "retries": 3,
     }
 
+    if yt_extractor_args:
+        opts["extractor_args"] = {"youtube": yt_extractor_args}
     if _FFMPEG_PATH:
         opts["ffmpeg_location"] = _FFMPEG_PATH
-
     if cookie_file:
         opts["cookiefile"] = cookie_file
-
     if proxy_url:
         opts["proxy"] = proxy_url
 
     return opts
 
 
-def _make_format_opts(fmt: str) -> dict:
-    if fmt == "mp3":
+def _make_format_opts(fmt: str, embed_thumb: bool = False) -> dict:
+    fmt_l = (fmt or "best").lower()
+    if fmt_l in ("mp3", "audio", "320k", "256k", "192k", "128k"):
+        q = fmt_l[:-1] if fmt_l.endswith("k") else "320"
+        pps = [{
+            "key": "FFmpegExtractAudio",
+            "preferredcodec": "mp3",
+            "preferredquality": q,
+        }]
+        if embed_thumb:
+            pps.append({"key": "FFmpegMetadata"})
+        return {"format": "bestaudio/best", "postprocessors": pps, "writethumbnail": embed_thumb}
+    if fmt_l == "m4a":
+        return {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "m4a", "preferredquality": "256"}],
+        }
+    if fmt_l == "wav":
         return {
             "format": "bestaudio/best",
-            "postprocessors": [{
-                "key": "FFmpegExtractAudio",
-                "preferredcodec": "mp3",
-                "preferredquality": "320",
-            }],
+            "postprocessors": [{"key": "FFmpegExtractAudio", "preferredcodec": "wav"}],
         }
-    if fmt in ["8k", "4320p", "4320"]:
-        return {
-            "format": "bestvideo[height<=4320]+bestaudio/best[height<=4320]/best",
-        }
-    if fmt in ["4k", "2160p", "2160"]:
-        return {
-            "format": "bestvideo[height<=2160]+bestaudio/best[height<=2160]/best",
-        }
-    if fmt in ["2k", "1440p", "1440"]:
-        return {
-            "format": "bestvideo[height<=1440]+bestaudio/best[height<=1440]/best",
-        }
-    if fmt in ["1080p", "1080"]:
-        return {
-            "format": "bestvideo[height<=1080]+bestaudio/best[height<=1080]/best",
-        }
-    if fmt in ["720p", "720"]:
-        return {
-            "format": "bestvideo[height<=720]+bestaudio/best[height<=720]/best",
-        }
-    if fmt in ["480p", "480"]:
-        return {
-            "format": "bestvideo[height<=480]+bestaudio/best[height<=480]/best",
-        }
-    if fmt in ["360p", "360"]:
-        return {
-            "format": "bestvideo[height<=360]+bestaudio/best[height<=360]/best",
-        }
-    # "best" - maximum quality available (8K 4320p / 4K 2160p / 2K 1440p / 1080p FHD)
-    return {
-        "format": "bestvideo+bestaudio/best",
+
+    height_map = {
+        "8k": 4320, "4320p": 4320, "4320": 4320,
+        "4k": 2160, "2160p": 2160, "2160": 2160,
+        "2k": 1440, "1440p": 1440, "1440": 1440,
+        "1080p": 1080, "1080": 1080,
+        "720p": 720, "720": 720,
+        "480p": 480, "480": 480,
+        "360p": 360, "360": 360,
     }
+    if fmt_l in height_map:
+        h = height_map[fmt_l]
+        return {"format": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"}
+    return {"format": "bestvideo+bestaudio/best"}
 
 
-def _download_ytdlp(task_id: str, url: str, fmt: str):
-    if fmt == "thumbnail":
+def _move_isolated_output(task_dir: Path, preferred_path: Path) -> Path:
+    """Select final downloaded file inside isolated task_dir and move it cleanly to DOWNLOAD_DIR."""
+    src_file = preferred_path if preferred_path.exists() else None
+    if not src_file:
+        candidates = [
+            f for f in task_dir.iterdir()
+            if f.is_file() and not f.name.endswith((".part", ".ytdl", ".aria2"))
+        ]
+        if candidates:
+            candidates.sort(key=lambda x: x.stat().st_mtime, reverse=True)
+            src_file = candidates[0]
+    if not src_file or not src_file.exists():
+        raise Exception("Downloaded output file was not created")
+
+    dest = DOWNLOAD_DIR / _clean_filename(src_file.name)
+    if dest.exists() and dest != src_file:
+        dest = DOWNLOAD_DIR / f"{dest.stem}_{uuid.uuid4().hex[:5]}{dest.suffix}"
+    shutil.move(str(src_file), str(dest))
+    return dest
+
+
+def _download_ytdlp(task_id: str, url: str, fmt: str, display_title_override: Optional[str] = None, embed_thumb: bool = False):
+    fmt_l = (fmt or "best").lower()
+    if fmt_l == "thumbnail":
         with yt_dlp.YoutubeDL(_info_ydl_opts()) as ydl:
             info = ydl.extract_info(url, download=False)
             if "entries" in info:
@@ -1670,8 +2013,8 @@ def _download_ytdlp(task_id: str, url: str, fmt: str):
 
         safe_name = _clean_filename(title)
         img_path = DOWNLOAD_DIR / f"{safe_name}_Cover.jpg"
-        req = urllib.request.Request(thumb_url, headers={"User-Agent": "Mozilla/5.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp, open(img_path, "wb") as f:
+        req = urllib.request.Request(thumb_url, headers={"User-Agent": _get_random_user_agent()})
+        with _safe_urlopen(req, timeout=10) as resp, open(img_path, "wb") as f:
             f.write(resp.read())
 
         _finish_task(task_id, {
@@ -1684,15 +2027,18 @@ def _download_ytdlp(task_id: str, url: str, fmt: str):
         })
         return
 
-    outtmpl = str(DOWNLOAD_DIR / "%(title).90s.%(ext)s")
+    task_dir = DOWNLOAD_DIR / f"task_{task_id[:12]}"
+    task_dir.mkdir(parents=True, exist_ok=True)
+    outtmpl = str(task_dir / "%(title).90s.%(ext)s")
 
     def progress_hook(d):
+        if _is_task_cancelled(task_id):
+            raise Exception("Download cancelled by user")
         if d["status"] == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             downloaded = d.get("downloaded_bytes", 0)
             pct = int(downloaded / total * 100) if total else 0
 
-            # Stabilized Speed & ETA Smoothing via Exponential Moving Average (EMA)
             raw_speed = d.get("speed")
             with _lock:
                 task_data = downloads.get(task_id, {})
@@ -1700,22 +2046,13 @@ def _download_ytdlp(task_id: str, url: str, fmt: str):
                     raise Exception("Download cancelled by user")
                 prev_speed = task_data.get("_smoothed_speed")
                 if raw_speed and raw_speed > 0:
-                    if prev_speed is None or prev_speed <= 0:
-                        smoothed_speed = float(raw_speed)
-                    else:
-                        # Alpha = 0.28 gives responsive adaptation while filtering wild 1-sample spikes/drops
-                        smoothed_speed = 0.28 * float(raw_speed) + 0.72 * prev_speed
+                    smoothed_speed = float(raw_speed) if (prev_speed is None or prev_speed <= 0) else (0.28 * float(raw_speed) + 0.72 * prev_speed)
                 else:
                     smoothed_speed = prev_speed or 0.0
 
                 speed_str = _format_speed(smoothed_speed) if smoothed_speed > 0 else (d.get("_speed_str", "").strip() or "Streaming...")
-
-                # Stabilized ETA countdown
                 remaining = max(0, total - downloaded) if total else 0
-                if smoothed_speed > 0 and remaining > 0:
-                    eta_str = _format_eta(remaining / smoothed_speed)
-                else:
-                    eta_str = d.get("_eta_str", "").strip()
+                eta_str = _format_eta(remaining / smoothed_speed) if (smoothed_speed > 0 and remaining > 0) else d.get("_eta_str", "").strip()
 
                 downloads[task_id].update({
                     "status": "downloading",
@@ -1734,86 +2071,61 @@ def _download_ytdlp(task_id: str, url: str, fmt: str):
                     downloads[task_id]["status"] = "processing"
                     downloads[task_id]["filename"] = Path(d["filename"]).name
 
+    u_low = url.lower()
+    use_aria2c = any(k in u_low for k in ("youtube.com", "youtu.be", "ytsearch"))
+    is_audio_fmt = fmt_l in ("mp3", "m4a", "wav", "audio", "320k", "256k", "192k", "128k")
     opts = {
-        **_base_ydl_opts(outtmpl, [progress_hook]),
-        **_make_format_opts(fmt),
+        **_base_ydl_opts(outtmpl, [progress_hook], allow_aria2c=use_aria2c),
+        **_make_format_opts(fmt_l, embed_thumb=embed_thumb),
     }
 
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
+    def _run_extract_and_finalize(run_opts: dict):
+        with yt_dlp.YoutubeDL(run_opts) as ydl:
             info = ydl.extract_info(url, download=True)
             if "entries" in info:
                 info = info["entries"][0]
-
             filename = ydl.prepare_filename(info)
-            if fmt == "mp3":
+            if fmt_l in ("mp3", "audio", "320k", "256k", "192k", "128k"):
                 filename = str(Path(filename).with_suffix(".mp3"))
-            elif fmt != "thumbnail":
+            elif fmt_l in ("m4a", "wav"):
+                filename = str(Path(filename).with_suffix(f".{fmt_l}"))
+            else:
                 cand_mp4 = Path(filename).with_suffix(".mp4")
                 if cand_mp4.exists():
                     filename = str(cand_mp4)
-
-            file_path = Path(filename)
-            if not file_path.exists():
-                stem_sub = re.sub(r"[^\w\s-]", "", file_path.stem[:25]).strip().lower()
-                candidates = []
-                for item in DOWNLOAD_DIR.iterdir():
-                    if item.is_file() and not item.name.endswith(".part") and not item.name.endswith(".ytdl"):
-                        if stem_sub and stem_sub in item.name.lower():
-                            candidates.append(item)
-                        elif item.stat().st_mtime >= (time.time() - 300):
-                            candidates.append(item)
-                if candidates:
-                    candidates.sort(key=lambda x: x.stat().st_mtime, reverse=True)
-                    file_path = candidates[0]
-
-            actual_size = file_path.stat().st_size if file_path.exists() else 0
-
+            final_path = _move_isolated_output(task_dir, Path(filename))
+            actual_size = final_path.stat().st_size if final_path.exists() else 0
             _finish_task(task_id, {
-                "filename": file_path.name,
-                "file_path": str(file_path.resolve()),
+                "filename": final_path.name,
+                "file_path": str(final_path.resolve()),
                 "size_str": _format_size(actual_size),
-                "is_audio": fmt == "mp3",
-                "title": info.get("title", file_path.name),
+                "is_audio": is_audio_fmt,
+                "title": display_title_override or info.get("title", final_path.name),
                 "thumbnail": info.get("thumbnail", ""),
             })
-            _cleanup_temp_files(info.get("title", file_path.name))
+
+    try:
+        _run_extract_and_finalize(opts)
     except Exception as e:
-        if "No video formats found" in str(e) and "instagram.com" in url.lower():
-            # Automatically redirect to Instagram specialist engine
-            _download_instagram(task_id, url, fmt)
+        if "No video formats found" in str(e) and "instagram.com" in u_low:
+            shutil.rmtree(task_dir, ignore_errors=True)
+            _download_instagram(task_id, url, fmt_l)
             return
 
-        # If aria2c fails on a specific stream, retry with yt-dlp native multi-fragment downloader
-        if "aria2c" in str(e).lower() and "external_downloader" in opts:
+        if "No video formats found" in str(e) and ("pinterest." in u_low or "pin.it" in u_low):
+            pin_media = _fetch_pinterest_media(url)
+            if pin_media and pin_media.get("url"):
+                shutil.rmtree(task_dir, ignore_errors=True)
+                _download_direct_stream(task_id, pin_media["url"], fmt_l)
+                return
+
+        if not _is_task_cancelled(task_id) and "external_downloader" in opts:
             try:
-                print(f"[RETRY-FALLBACK] Retrying task {task_id} with native engine...")
                 fallback_opts = dict(opts)
                 fallback_opts.pop("external_downloader", None)
                 fallback_opts.pop("external_downloader_args", None)
-                with yt_dlp.YoutubeDL(fallback_opts) as ydl_fb:
-                    info_fb = ydl_fb.extract_info(url, download=True)
-                    if "entries" in info_fb:
-                        info_fb = info_fb["entries"][0]
-                    fn_fb = ydl_fb.prepare_filename(info_fb)
-                    if fmt == "mp3":
-                        fn_fb = str(Path(fn_fb).with_suffix(".mp3"))
-                    elif fmt != "thumbnail":
-                        cand_mp4 = Path(fn_fb).with_suffix(".mp4")
-                        if cand_mp4.exists():
-                            fn_fb = str(cand_mp4)
-                    fp_fb = Path(fn_fb)
-                    sz_fb = fp_fb.stat().st_size if fp_fb.exists() else 0
-                    _finish_task(task_id, {
-                        "filename": fp_fb.name,
-                        "file_path": str(fp_fb.resolve()),
-                        "size_str": _format_size(sz_fb),
-                        "is_audio": fmt == "mp3",
-                        "title": info_fb.get("title", fp_fb.name),
-                        "thumbnail": info_fb.get("thumbnail", ""),
-                    })
-                    _cleanup_temp_files(info_fb.get("title", fp_fb.name))
-                    return
+                _run_extract_and_finalize(fallback_opts)
+                return
             except Exception as e_fb:
                 e = e_fb
 
@@ -1827,76 +2139,177 @@ def _download_ytdlp(task_id: str, url: str, fmt: str):
                     "speed": "",
                     "eta": "",
                 })
-        print(f"[DOWNLOAD-ERROR] Task {task_id}: {clean_err}")
         raise e
+    finally:
+        shutil.rmtree(task_dir, ignore_errors=True)
+
+
+def _format_ffmpeg_headers(headers: Optional[dict]) -> str:
+    hdrs = dict(headers or {})
+    if "User-Agent" not in hdrs:
+        hdrs["User-Agent"] = _get_random_user_agent()
+    lines = []
+    for k, v in hdrs.items():
+        ks = str(k).replace("\r", "").replace("\n", "").strip()
+        vs = str(v).replace("\r", "").replace("\n", "").strip()
+        if ks and vs:
+            lines.append(f"{ks}: {vs}\r\n")
+    return "".join(lines)
 
 
 def _download_trimmed_media(task_id: str, url: str, fmt: str, start_time: str, end_time: str):
-    """Zero-full-download precision trimmer using FFmpeg input seeking."""
-    with _lock:
-        if task_id in downloads:
-            downloads[task_id].update({
-                "status": "downloading",
-                "progress": 20,
-                "speed": "Virtual Byte-Range Seek",
-                "eta": f"Clipping {start_time} - {end_time}",
-            })
+    """Precision trimmer supporting both progressive and HD DASH video+audio streams."""
+    if not _FFMPEG_PATH:
+        raise Exception("FFmpeg binary is not installed on server for trimming")
 
+    _update_task(task_id, {
+        "status": "downloading",
+        "progress": 20,
+        "speed": "Virtual Byte-Range Seek",
+        "eta": f"Clipping {start_time} - {end_time}",
+    })
+
+    # Support Spotify URLs in trim mode via YouTube search target
+    resolve_url = _fetch_spotify_metadata(url)["yt_query"] if "spotify.com" in url.lower() else url
     with yt_dlp.YoutubeDL(_info_ydl_opts()) as ydl:
-        info = ydl.extract_info(url, download=False)
+        info = ydl.extract_info(resolve_url, download=False)
         if "entries" in info:
             info = info["entries"][0]
         title = info.get("title") or "clip"
         formats = info.get("formats") or []
 
-        direct_url = None
-        if fmt == "mp3":
-            audio_formats = [f for f in formats if f.get("vcodec") == "none" and f.get("url")]
-            if audio_formats:
-                audio_formats.sort(key=lambda x: x.get("abr") or 0, reverse=True)
-                direct_url = audio_formats[0]["url"]
-        else:
-            prog = [f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("url")]
-            if prog:
-                prog.sort(key=lambda x: x.get("height") or 0, reverse=True)
-                direct_url = prog[0]["url"]
-            elif formats:
-                direct_url = formats[-1]["url"]
+    fmt_l = (fmt or "best").lower()
+    target_h = None
+    for k, h in (("8k", 4320), ("4320p", 4320), ("4k", 2160), ("2160p", 2160), ("2k", 1440), ("1440p", 1440), ("1080p", 1080), ("720p", 720), ("480p", 480), ("360p", 360)):
+        if fmt_l == k or fmt_l == k.rstrip("p"):
+            target_h = h
+            break
 
-    if not direct_url:
-        _download_ytdlp(task_id, url, fmt)
+    video_url = None
+    video_hdrs = {}
+    audio_url = None
+    audio_hdrs = {}
+
+    audio_formats = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
+    audio_formats.sort(key=lambda x: (x.get("abr") or x.get("tbr") or 0), reverse=True)
+    if audio_formats:
+        audio_url = audio_formats[0]["url"]
+        audio_hdrs = audio_formats[0].get("http_headers") or {}
+
+    if fmt_l not in ("mp3", "m4a", "wav", "audio"):
+        prog = [f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("url")]
+        if target_h:
+            prog_match = [f for f in prog if (f.get("height") or 0) <= target_h]
+        else:
+            prog_match = prog
+        prog_match.sort(key=lambda x: (x.get("height") or 0, x.get("tbr") or 0), reverse=True)
+
+        v_only = [f for f in formats if f.get("vcodec") != "none" and f.get("url")]
+        if target_h:
+            v_cand = [f for f in v_only if (f.get("height") or 0) <= target_h]
+        else:
+            v_cand = v_only
+        v_cand.sort(key=lambda x: (x.get("height") or 0, 1 if "avc" in (x.get("vcodec") or "").lower() else 0, x.get("tbr") or 0), reverse=True)
+
+        best_prog_h = prog_match[0].get("height") or 0 if prog_match else 0
+        best_v_h = v_cand[0].get("height") or 0 if v_cand else 0
+        if v_cand and audio_url and (not prog_match or best_v_h > best_prog_h):
+            video_url = v_cand[0]["url"]
+            video_hdrs = v_cand[0].get("http_headers") or {}
+        elif prog_match:
+            video_url = prog_match[0]["url"]
+            video_hdrs = prog_match[0].get("http_headers") or {}
+            audio_url = None  # Progressive already contains audio
+
+    if not video_url and not audio_url:
+        _download_ytdlp(task_id, resolve_url, fmt_l)
         return
 
     safe_title = _clean_filename(title)
     s_clean = start_time.replace(":", ".")
     e_clean = end_time.replace(":", ".")
-    ext = "mp3" if fmt == "mp3" else "mp4"
+    ext = "mp3" if fmt_l in ("mp3", "audio") else ("m4a" if fmt_l == "m4a" else ("wav" if fmt_l == "wav" else "mp4"))
     out_file = DOWNLOAD_DIR / f"{safe_title}_Clip_{s_clean}_to_{e_clean}.{ext}"
 
-    with _lock:
-        if task_id in downloads:
-            downloads[task_id].update({"status": "processing", "progress": 60, "speed": "FFmpeg Range Cut", "eta": "Finalizing"})
+    _update_task(task_id, {"status": "processing", "progress": 60, "speed": "FFmpeg Range Cut", "eta": "Finalizing"})
 
-    cmd = [_FFMPEG_PATH, "-y", "-ss", start_time, "-to", end_time, "-i", direct_url]
-    if fmt == "mp3":
-        cmd += ["-vn", "-c:a", "libmp3lame", "-b:a", "320k", str(out_file.resolve())]
+    if ext in ("mp3", "m4a", "wav"):
+        src_u = audio_url or video_url
+        cmd = [
+            _FFMPEG_PATH, "-y", "-rw_timeout", "15000000",
+            "-headers", _format_ffmpeg_headers(audio_hdrs or video_hdrs),
+            "-ss", start_time, "-to", end_time, "-i", src_u, "-vn",
+        ]
+        if ext == "wav":
+            cmd += ["-c:a", "pcm_s16le", str(out_file.resolve())]
+        elif ext == "m4a":
+            cmd += ["-c:a", "aac", "-b:a", "256k", str(out_file.resolve())]
+        else:
+            cmd += ["-c:a", "libmp3lame", "-b:a", "320k", str(out_file.resolve())]
+    elif audio_url and video_url:
+        cmd = [
+            _FFMPEG_PATH, "-y", "-rw_timeout", "15000000",
+            "-headers", _format_ffmpeg_headers(video_hdrs),
+            "-ss", start_time, "-to", end_time, "-i", video_url,
+            "-rw_timeout", "15000000",
+            "-headers", _format_ffmpeg_headers(audio_hdrs),
+            "-ss", start_time, "-to", end_time, "-i", audio_url,
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-movflags", "+faststart",
+            str(out_file.resolve()),
+        ]
     else:
-        cmd += ["-c", "copy", "-movflags", "+faststart", str(out_file.resolve())]
+        cmd = [
+            _FFMPEG_PATH, "-y", "-rw_timeout", "15000000",
+            "-headers", _format_ffmpeg_headers(video_hdrs),
+            "-ss", start_time, "-to", end_time, "-i", video_url,
+            "-c", "copy", "-movflags", "+faststart",
+            str(out_file.resolve()),
+        ]
 
-    subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    _register_proc(task_id, proc)
+    try:
+        proc.communicate(timeout=300)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.wait(timeout=3)
+    finally:
+        _unregister_proc(task_id, proc)
+
+    if _is_task_cancelled(task_id):
+        out_file.unlink(missing_ok=True)
+        raise Exception("Download cancelled by user")
+
+    if (not out_file.exists() or out_file.stat().st_size == 0) and ext == "mp4":
+        cmd_re = [
+            _FFMPEG_PATH, "-y", "-rw_timeout", "15000000",
+            "-headers", _format_ffmpeg_headers(video_hdrs),
+            "-ss", start_time, "-to", end_time, "-i", video_url,
+        ]
+        if audio_url:
+            cmd_re += [
+                "-rw_timeout", "15000000",
+                "-headers", _format_ffmpeg_headers(audio_hdrs),
+                "-ss", start_time, "-to", end_time, "-i", audio_url,
+                "-map", "0:v:0", "-map", "1:a:0",
+            ]
+        cmd_re += ["-c:v", "libx264", "-preset", "veryfast", "-c:a", "aac", "-movflags", "+faststart", str(out_file.resolve())]
+        proc2 = subprocess.Popen(cmd_re, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        _register_proc(task_id, proc2)
+        try:
+            proc2.communicate(timeout=300)
+        finally:
+            _unregister_proc(task_id, proc2)
+
     if not out_file.exists() or out_file.stat().st_size == 0:
-        # Keyframe boundary fallback
-        cmd_reencode = [_FFMPEG_PATH, "-y", "-ss", start_time, "-to", end_time, "-i", direct_url, "-c:v", "libx264", "-c:a", "aac", str(out_file.resolve())]
-        subprocess.run(cmd_reencode, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-
-    if not out_file.exists():
         raise Exception("FFmpeg trimmer was unable to render the selected clip range")
 
     _finish_task(task_id, {
         "filename": out_file.name,
         "file_path": str(out_file.resolve()),
         "size_str": _format_size(out_file.stat().st_size),
-        "is_audio": fmt == "mp3",
+        "is_audio": ext in ("mp3", "m4a", "wav"),
         "title": f"{title} (Clip {start_time}-{end_time})",
         "thumbnail": info.get("thumbnail") or "",
     })
@@ -1906,59 +2319,52 @@ def _download_trimmed_media(task_id: str, url: str, fmt: str, start_time: str, e
 # MASTER ROUTER DISPATCHER
 # ──────────────────────────────────────────────────────────────
 def master_download_worker(task_id: str, url: str, fmt: str, start_time: Optional[str] = None, end_time: Optional[str] = None):
-    with _lock:
-        if task_id in downloads and downloads[task_id].get("status") == "cancelled":
-            return
+    if _is_task_cancelled(task_id):
+        return
     try:
+        clean_target = _normalize_media_url(url)
         if start_time and end_time:
-            _download_trimmed_media(task_id, url, fmt, start_time, end_time)
+            _download_trimmed_media(task_id, clean_target, fmt, start_time, end_time)
             return
 
-        url_lower = url.lower()
+        url_lower = clean_target.lower()
 
-        # 1. YouTube Community Post
-        yt_post_id = _extract_youtube_post_id(url)
+        yt_post_id = _extract_youtube_post_id(clean_target)
         if yt_post_id:
             _download_youtube_post(task_id, yt_post_id, fmt)
             return
 
-        # 2. YouTube Channel Art & Avatar
-        yt_channel_handle = _extract_youtube_channel_handle(url)
+        yt_channel_handle = _extract_youtube_channel_handle(clean_target)
         if yt_channel_handle:
             _download_youtube_channel(task_id, yt_channel_handle, fmt)
             return
 
-        # 3. Instagram DP / Profile (exclude posts / reels)
-        ig_user = _extract_instagram_username(url)
-        if ig_user and not _get_instagram_shortcode(url):
+        ig_user = _extract_instagram_username(clean_target)
+        if ig_user and not _get_instagram_shortcode(clean_target):
             _download_instagram_dp(task_id, ig_user, fmt)
             return
 
-        # 4. Twitter / X Profile DP (exclude status / tweet)
-        tw_user = _extract_twitter_username(url)
+        tw_user = _extract_twitter_username(clean_target)
         if tw_user and "/status/" not in url_lower:
             _download_twitter_dp(task_id, tw_user, fmt)
             return
 
-        # 5. Instagram Media (Reels, Posts, Carousels)
         if any(d in url_lower for d in ["instagram.com", "instagr.am", "ig.me"]):
-            _download_instagram(task_id, url, fmt)
+            _download_instagram(task_id, clean_target, fmt)
         elif "spotify.com" in url_lower:
-            _download_spotify(task_id, url, fmt)
-        elif re.search(r"\.(mp4|mkv|webm|mp3|wav|jpg|png|zip|pdf)($|\?)", url_lower) and not any(k in url_lower for k in ["youtube", "youtu.be", "twitter", "x.com"]):
+            _download_spotify(task_id, clean_target, fmt)
+        elif re.search(r"\.(mp4|mkv|webm|mp3|wav|jpg|jpeg|png|zip|pdf)($|\?)", urllib.parse.urlparse(url_lower).path) and not any(k in url_lower for k in ["youtube", "youtu.be", "twitter", "x.com"]):
             try:
-                _download_direct_stream(task_id, url, fmt)
+                _download_direct_stream(task_id, clean_target, fmt)
             except Exception:
-                _download_ytdlp(task_id, url, fmt)
+                _download_ytdlp(task_id, clean_target, fmt)
         else:
-            _download_ytdlp(task_id, url, fmt)
+            _download_ytdlp(task_id, clean_target, fmt)
     except Exception as e:
-        with _lock:
-            if task_id in downloads and downloads[task_id].get("status") == "cancelled":
-                return
-            err = _clean_error_message(str(e), url)
-            if task_id in downloads:
-                downloads[task_id].update({"status": "error", "error": err[:350]})
+        if _is_task_cancelled(task_id):
+            return
+        err = _clean_error_message(str(e), url)
+        _update_task(task_id, {"status": "error", "error": err[:350]})
 
 
 # ──────────────────────────────────────────────────────────────
@@ -2050,27 +2456,107 @@ def test_no_resume_file(request: Request):
 @app.api_route("/api/version", methods=["GET", "HEAD"])
 def get_app_version():
     tunnel_url = _get_public_tunnel_url()
-    apk_url = f"{tunnel_url}/Downloadivo_v6.0.3.apk" if tunnel_url else "https://downloadivo.vercel.app/Downloadivo_v6.0.3.apk"
+    apk_url = f"{tunnel_url}/Downloadivo_v6.0.3.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.3.apk"
     return {
         "version_code": 603,
         "version_name": "6.0.3",
         "min_version_code": 10,
         "apk_url": apk_url,
         "changelog": (
-            "- Downloadivo v6.0.3 Video Player & Haptics Polish\n"
-            "- Fix Video Seeking & Scrubbing: Timeline duration sync & seekable URI normalization\n"
-            "- Zero Initial Black Screen: Instant poster frame thumbnail while ExoPlayer decodes\n"
-            "- YouTube-Grade Haptic Alignment: Clean, subtle tactile feedback only on 10s double-tap seek\n"
-            "- Smooth YouTube Exit Physics: Bottom-center scale down + slide down + fade out\n"
-            "- Video Player Exit Crash Guard: Null-safe lifecycle cleanup & safe orientation restore\n"
-            "- Security Patch: Anti-SSRF Protection, Path Traversal Guards, and HTTP Security Headers\n"
-            "- Active Download Progress: Dynamic stream accounting without 99% freeze\n"
-            "- Gemini Liquid Glow: Ethereal dynamic fluid ambient background\n"
-            "- In-App Update: Direct reliable package installer & live percentage"
+            "- Downloadivo v6.0.3 Stability, Cloud & Streaming Upgrade\n"
+            "- Fix Chunked Stream Downloads: Reliable HD 1080p/4K/MP3 & Trim completion\n"
+            "- Home UI & Batch Queue Fix: Clear error banner & multi-link batch actions\n"
+            "- Spotify & Pinterest HD Support: Full 320k audio & direct pin media\n"
+            "- Player Polish: Audio Focus, PiP preservation, and Android 14+ notification controls"
         ),
         "force_update": False,
-        "release_date": datetime.now().strftime("%Y-%m-%d"),
+        "release_date": "2026-11-30",
     }
+
+
+def _parse_byte_range(range_header: str, total_len: int) -> Optional[Tuple[int, int]]:
+    """Parse an HTTP `Range: bytes=start-end` header; returns None if unsatisfiable/invalid."""
+    if not range_header or not range_header.lower().startswith("bytes=") or total_len <= 0:
+        return None
+    spec = range_header[6:].strip().split(",")[0].strip()
+    if "-" not in spec:
+        return None
+    start_s, end_s = spec.split("-", 1)
+    start_s, end_s = start_s.strip(), end_s.strip()
+    try:
+        if not start_s:
+            suffix_len = int(end_s)
+            if suffix_len <= 0:
+                return None
+            start = max(0, total_len - suffix_len)
+            end = total_len - 1
+        else:
+            start = int(start_s)
+            end = int(end_s) if end_s else total_len - 1
+    except ValueError:
+        return None
+    if start < 0 or start >= total_len or end < start:
+        return None
+    return start, min(end, total_len - 1)
+
+
+def _serve_file_with_range(
+    target_path: Path,
+    dl_name: str,
+    media_type: str,
+    request: Optional[Request],
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> Response:
+    """Serve a local file with full HTTP 206 Range + HEAD support."""
+    file_size = target_path.stat().st_size
+    ext = dl_name.rsplit(".", 1)[-1] if "." in dl_name else target_path.suffix.lstrip(".") or "bin"
+    base_stem = dl_name[: -(len(ext) + 1)] if dl_name.lower().endswith(f".{ext.lower()}") else dl_name
+    headers = {
+        "Content-Disposition": _safe_content_disposition(base_stem, ext),
+        "Accept-Ranges": "bytes",
+        "X-Expected-Total-Bytes": str(file_size),
+    }
+    if extra_headers:
+        headers.update(extra_headers)
+
+    is_head = bool(request and request.method == "HEAD")
+    range_header = request.headers.get("range") if request else None
+    if range_header and range_header.lower().startswith("bytes="):
+        parsed = _parse_byte_range(range_header, file_size)
+        if parsed is None:
+            return Response(
+                status_code=416,
+                headers={"Content-Range": f"bytes */{file_size}", "Accept-Ranges": "bytes"},
+            )
+        start, end = parsed
+        length = end - start + 1
+        headers["Content-Range"] = f"bytes {start}-{end}/{file_size}"
+        headers["Content-Length"] = str(length)
+        status_code = 206
+    else:
+        start = 0
+        length = file_size
+        headers["Content-Length"] = str(file_size)
+        status_code = 200
+
+    if is_head:
+        return Response(status_code=status_code, media_type=media_type, headers=headers)
+
+    resolved_str = str(target_path.resolve())
+
+    def iter_file_slice():
+        remaining = length
+        with open(resolved_str, "rb") as f:
+            if start > 0:
+                f.seek(start)
+            while remaining > 0:
+                chunk = f.read(min(262144, remaining))
+                if not chunk:
+                    break
+                remaining -= len(chunk)
+                yield chunk
+
+    return StreamingResponse(iter_file_slice(), status_code=status_code, media_type=media_type, headers=headers)
 
 
 @app.api_route("/Downloadivo_v6.0.3.apk", methods=["GET", "HEAD"])
@@ -2093,39 +2579,25 @@ def get_app_version():
 @app.api_route("/downloadivo-v2.0.apk", methods=["GET", "HEAD"])
 @app.api_route("/downloadivo-v1.0.apk", methods=["GET", "HEAD"])
 @app.api_route("/downloadivo-v5.0.0.apk", methods=["GET", "HEAD"])
-def download_app_apk():
+def download_app_apk(request: Request):
     apk_paths = [
-        ASSETS_DIR / "Downloadivo_v6.0.3.apk",
         Path(__file__).parent / "Downloadivo_v6.0.3.apk",
-        ASSETS_DIR / "Downloadivo_v6.0.2.apk",
-        Path(__file__).parent / "Downloadivo_v6.0.2.apk",
-        ASSETS_DIR / "Downloadivo_v6.0.1.apk",
-        Path(__file__).parent / "Downloadivo_v6.0.1.apk",
-        ASSETS_DIR / "Downloadivo_v6.apk",
-        Path(__file__).parent / "Downloadivo_v6.apk",
-        ASSETS_DIR / "downloadivo-v6.0.1.apk",
-        ASSETS_DIR / "downloadivo-v6.0.0.apk",
-        ASSETS_DIR / "downloadivo.apk",
-        Path(__file__).parent / "assets" / "Downloadivo_v6.0.1.apk",
-        Path(__file__).parent / "assets" / "Downloadivo_v6.apk",
-        Path(__file__).parent / "assets" / "downloadivo-v6.0.0.apk",
-        Path(__file__).parent / "assets" / "downloadivo.apk",
+        ASSETS_DIR / "Downloadivo_v6.0.3.apk",
         Path(__file__).parent / "downloadivo.apk",
-        Path(r"C:\Users\DELL\.gemini\antigravity\brain\1da08657-5391-4375-be16-0f191d65d02b\Downloadivo_v6.apk"),
-        Path(r"C:\Users\DELL\.gemini\antigravity\brain\1da08657-5391-4375-be16-0f191d65d02b\downloadivo-v6.0.0.apk"),
-        Path(r"C:\Users\DELL\.gemini\antigravity\brain\1da08657-5391-4375-be16-0f191d65d02b\downloadivo.apk"),
+        ASSETS_DIR / "downloadivo.apk",
     ]
     for p in apk_paths:
-        if p.exists() and p.stat().st_size > 1000000:
-            return FileResponse(
-                path=str(p),
-                filename="Downloadivo_v6.0.3.apk",
-                media_type="application/vnd.android.package-archive",
-                headers={
+        if p.exists() and p.stat().st_size > 1_000_000:
+            return _serve_file_with_range(
+                p,
+                "Downloadivo_v6.0.3.apk",
+                "application/vnd.android.package-archive",
+                request,
+                extra_headers={
                     "Cache-Control": "no-cache, no-store, must-revalidate, max-age=0",
                     "Pragma": "no-cache",
-                    "Expires": "0"
-                }
+                    "Expires": "0",
+                },
             )
     raise HTTPException(status_code=404, detail="APK build in progress")
 
@@ -2140,6 +2612,8 @@ def index():
 @app.get("/onboarding", response_class=HTMLResponse)
 def get_onboarding():
     html_file = Path(__file__).parent / "onboarding.html"
+    if not html_file.exists():
+        raise HTTPException(status_code=404, detail="Onboarding page not packaged")
     with open(html_file, encoding="utf-8") as f:
         return f.read()
 
@@ -2148,15 +2622,18 @@ def get_onboarding():
 def system_info(request: Request):
     is_remote = _is_remote_request(request)
     is_localhost = not is_remote
-    client_ip = (
-        request.headers.get("cf-connecting-ip")
-        or (request.headers.get("x-forwarded-for", "").split(",")[0].strip())
-        or (request.client.host if request.client else "127.0.0.1")
-    )
+    client_ip = _get_real_client_ip(request)
     total, used, free = shutil.disk_usage(DOWNLOAD_DIR)
-    files = [f for f in DOWNLOAD_DIR.glob("*") if f.is_file() and not f.name.endswith(".gitkeep")]
+    files = [f for f in DOWNLOAD_DIR.glob("*") if f.is_file() and not f.name.endswith(".gitkeep") and not f.name.startswith(".")]
     consumed = sum(f.stat().st_size for f in files)
     public_url = _get_public_tunnel_url()
+
+    has_bgutil = False
+    try:
+        import importlib.util
+        has_bgutil = importlib.util.find_spec("yt_dlp_plugins.extractor.getpot_bgutil") is not None
+    except Exception:
+        pass
 
     return {
         "download_dir": str(DOWNLOAD_DIR),
@@ -2164,28 +2641,32 @@ def system_info(request: Request):
         "disk_total": _format_size(total),
         "downloads_count": len(files),
         "downloads_size": _format_size(consumed),
+        "deno_available": bool(_DENO_PATH),
         "node_available": bool(_NODE_PATH),
+        "js_runtime_available": bool(_DENO_PATH or _NODE_PATH),
         "ffmpeg_available": bool(_FFMPEG_PATH),
         "aria2c_available": bool(_ARIA2C_PATH),
         "cookies_configured": bool(_get_cookie_file()),
         "proxy_configured": bool(_get_proxy_url()),
-        "bgutil_pot_available": True,
+        "bgutil_pot_available": has_bgutil,
         "ytdlp_version": yt_dlp.version.__version__,
         "is_localhost": is_localhost,
         "is_remote": is_remote,
-        "is_cloud": not hasattr(os, "startfile"),
+        "is_cloud": IS_CLOUD_ENV,
         "client_ip": client_ip,
         "public_url": public_url,
     }
 
 
 @app.post("/system/update-ytdlp")
-def manual_update_ytdlp():
+def manual_update_ytdlp(request: Request):
+    if _is_remote_request(request):
+        raise HTTPException(status_code=403, detail="Admin updates are restricted to localhost.")
     ok, msg = _update_ytdlp()
     return {
         "success": ok,
-        "message": msg,
-        "current_version": yt_dlp.version.__version__
+        "message": msg[:400],
+        "current_version": yt_dlp.version.__version__,
     }
 
 
@@ -2197,49 +2678,50 @@ def get_tunnel_endpoint():
         "tunnel_url": tunnel,
         "direct_stream_url": tunnel,
         "active": bool(tunnel),
-        "public_url": tunnel
+        "public_url": tunnel,
     }
 
 
 @app.api_route("/info", methods=["GET", "POST"])
 async def get_info(request: Request, url: Optional[str] = None):
-    client_ip = (
-        request.headers.get("cf-connecting-ip")
-        or (request.headers.get("x-forwarded-for", "").split(",")[0].strip())
-        or (request.client.host if request.client else "127.0.0.1")
-    )
+    client_ip = _get_real_client_ip(request)
     if not _check_rate_limit(client_ip):
         raise HTTPException(status_code=429, detail="Too many preview requests. Please wait a moment.")
 
     target_url = url
+    if not target_url and request.method == "POST":
+        try:
+            raw_body = await request.body()
+            if raw_body:
+                parsed_b = json.loads(raw_body.decode("utf-8", errors="ignore"))
+                if isinstance(parsed_b, dict):
+                    target_url = parsed_b.get("url")
+        except Exception:
+            pass
     if not target_url:
-        if request.method == "POST":
-            try:
-                body = await request.json()
-                if isinstance(body, dict):
-                    target_url = body.get("url")
-            except Exception:
-                pass
-            if not target_url:
-                try:
-                    form = await request.form()
-                    target_url = form.get("url")
-                except Exception:
-                    pass
-        if not target_url:
-            target_url = request.query_params.get("url")
+        target_url = request.query_params.get("url")
 
     if not target_url:
         raise HTTPException(status_code=400, detail="URL is required")
 
-    target_url = _normalize_media_url(target_url.strip())
+    is_remote = _is_remote_request(request)
+    include_related = request.query_params.get("include_related") == "1"
+    return await asyncio.to_thread(_resolve_media_info, target_url, is_remote, include_related)
+
+
+def _resolve_media_info(target_url: str, is_remote: bool, include_related: bool = False):
+    extracted_in = _extract_urls(target_url)
+    clean_input = extracted_in[0] if extracted_in else target_url.strip()
+    if not _is_ssrf_safe_url(clean_input, is_remote):
+        raise HTTPException(status_code=400, detail="Restricted target URL: Private network access not allowed.")
+
+    target_url = _normalize_media_url(clean_input)
     url = target_url
-    if not _is_ssrf_safe_url(url, _is_remote_request(request)):
+    if not _is_ssrf_safe_url(url, is_remote):
         raise HTTPException(status_code=400, detail="Restricted target URL: Private network access not allowed.")
     url_lower = url.lower()
 
-    # Fast Cache Hit (Near 0ms instant response)
-    cached_resp = _get_cached_info(f"RESP:{url}") or _get_cached_info(f"RESP:{target_url}")
+    cached_resp = _get_cached_info(f"RESP:{url}") or _get_cached_info(f"RESP:{clean_input}")
     if cached_resp:
         return cached_resp
 
@@ -2263,6 +2745,8 @@ async def get_info(request: Request, url: Optional[str] = None):
                 "is_4k": False,
                 "is_post": True,
                 "resolutions": res_list,
+                "tunnel_url": _get_public_tunnel_url(),
+                "direct_stream_url": _get_public_tunnel_url(),
             }
 
     # 0.1 YouTube Channel Branding (Avatar & Banner)
@@ -2281,6 +2765,8 @@ async def get_info(request: Request, url: Optional[str] = None):
                 "is_4k": False,
                 "is_channel": True,
                 "resolutions": ["Channel Avatar (DP HD)", "Channel Banner (2560x1440 HD)", "Both (Avatar + Banner ZIP)"],
+                "tunnel_url": _get_public_tunnel_url(),
+                "direct_stream_url": _get_public_tunnel_url(),
             }
 
     # 0.2 Instagram Profile DP
@@ -2299,6 +2785,8 @@ async def get_info(request: Request, url: Optional[str] = None):
                 "is_4k": False,
                 "is_profile": True,
                 "resolutions": ["Original HD (Profile Picture DP)"],
+                "tunnel_url": _get_public_tunnel_url(),
+                "direct_stream_url": _get_public_tunnel_url(),
             }
 
     # 0.3 Twitter / X Profile DP
@@ -2317,18 +2805,18 @@ async def get_info(request: Request, url: Optional[str] = None):
                 "is_4k": False,
                 "is_profile": True,
                 "resolutions": ["Original HD (Profile Picture DP)"],
+                "tunnel_url": _get_public_tunnel_url(),
+                "direct_stream_url": _get_public_tunnel_url(),
             }
 
     # 1. Instagram fast inspector
     if "instagram.com" in url_lower:
-        # First try InstagramIE
         try:
-            ydl = yt_dlp.YoutubeDL({'quiet': True, 'skip_download': True, 'no_warnings': True})
-            ie = yt_dlp.extractor.instagram.InstagramIE(ydl)
-            info = ie.extract(url)
+            with yt_dlp.YoutubeDL(_info_ydl_opts()) as ydl:
+                info = ydl.extract_info(url, download=False)
             _set_cached_info(url, info)
-            if target_url and target_url != url:
-                _set_cached_info(target_url, info)
+            if clean_input != url:
+                _set_cached_info(clean_input, info)
 
             entries = info.get("entries") or [info]
             count = len(entries)
@@ -2339,17 +2827,13 @@ async def get_info(request: Request, url: Optional[str] = None):
 
             title = info.get("title") or ""
             if not title or title.startswith("Video by") or title.startswith("Post by"):
-                if info.get("description"):
-                    title = info["description"][:80].strip()
-                else:
-                    title = f"Post by {uploader_str}"
+                title = (info.get("description") or "")[:80].strip() or f"Post by {uploader_str}"
             if is_carousel:
                 title = f"{title} ({count} items)"
 
             first_entry = entries[0]
             thumbs = first_entry.get("thumbnails", [])
             thumb = thumbs[-1]["url"] if thumbs else (info.get("thumbnail") or "")
-
             duration_str = f"{count} items" if is_carousel else ("Reel" if has_video else "Photo")
             resolutions = ["1080p Full HD"] if has_video else [f"Original HD ({count} Photos)"]
 
@@ -2371,117 +2855,68 @@ async def get_info(request: Request, url: Optional[str] = None):
                 "direct_stream_url": _get_public_tunnel_url(),
             }
             _set_cached_info(f"RESP:{url}", resp_data)
-            if target_url and target_url != url:
-                _set_cached_info(f"RESP:{target_url}", resp_data)
+            if clean_input != url:
+                _set_cached_info(f"RESP:{clean_input}", resp_data)
             return resp_data
         except Exception:
-            # Fallback to Instagram oEmbed
-            try:
-                shortcode = _get_instagram_shortcode(url)
-                if shortcode:
-                    oembed_url = f"https://www.instagram.com/api/v1/oembed/?url=https://www.instagram.com/reel/{shortcode}/"
-                    req_o = urllib.request.Request(oembed_url, headers={"User-Agent": "Mozilla/5.0"})
-                    with urllib.request.urlopen(req_o, timeout=5) as r_o:
-                        o_data = json.loads(r_o.read().decode())
-                        o_title = o_data.get("title") or f"Instagram Post by @{o_data.get('author_name', 'creator')}"
-                        o_author = o_data.get("author_name") or "Instagram"
-                        o_thumb = o_data.get("thumbnail_url") or ""
-                        resp_data = {
-                            "title": o_title[:80],
-                            "thumbnail": o_thumb,
-                            "duration": "Reel" if "reel" in url.lower() else "Photo",
-                            "uploader": f"@{o_author}",
-                            "extractor": "Instagram",
-                            "is_youtube": False,
-                            "is_8k": False,
-                            "is_4k": False,
-                            "resolutions": ["1080p Full HD"],
-                            "format_sizes": {"1080p": "1080p Full HD", "best": "Best Quality"},
-                            "tunnel_url": _get_public_tunnel_url(),
-                            "direct_stream_url": _get_public_tunnel_url(),
-                        }
-                        _set_cached_info(f"RESP:{url}", resp_data)
-                        return resp_data
-            except Exception:
-                pass
-
-        # Second try Instaloader fallback
-        shortcode = _get_instagram_shortcode(url)
-        if shortcode:
-            try:
-                post = instaloader.Post.from_shortcode(_insta_loader.context, shortcode)
-                owner = post.owner_username or "user"
-                title = post.caption[:80] if post.caption else f"Instagram Post by @{owner}"
-                return {
-                    "title": title,
-                    "thumbnail": post.url,
-                    "duration": "Reel" if post.is_video else f"Photo ({post.mediacount} items)",
-                    "uploader": f"@{owner}",
-                    "extractor": "Instagram",
-                    "is_youtube": False,
-                    "is_8k": False,
-                    "is_4k": False,
-                    "is_carousel": post.mediacount > 1,
-                    "item_count": post.mediacount,
-                    "has_video": post.is_video,
-                    "resolutions": ["1080p HD"],
-                }
-            except Exception:
-                pass
+            shortcode = _get_instagram_shortcode(url)
+            if shortcode:
+                try:
+                    loader = _new_instaloader()
+                    post = instaloader.Post.from_shortcode(loader.context, shortcode)
+                    owner = post.owner_username or "user"
+                    title = post.caption[:80] if post.caption else f"Instagram Post by @{owner}"
+                    return {
+                        "title": title,
+                        "thumbnail": post.url,
+                        "duration": "Reel" if post.is_video else f"Photo ({post.mediacount} items)",
+                        "uploader": f"@{owner}",
+                        "extractor": "Instagram",
+                        "is_youtube": False,
+                        "is_8k": False,
+                        "is_4k": False,
+                        "is_carousel": post.mediacount > 1,
+                        "item_count": post.mediacount,
+                        "has_video": post.is_video,
+                        "resolutions": ["1080p HD"],
+                        "tunnel_url": _get_public_tunnel_url(),
+                        "direct_stream_url": _get_public_tunnel_url(),
+                    }
+                except Exception:
+                    pass
 
     # 2. Spotify fast inspector
     if "spotify.com" in url_lower:
-        clean_sp_url = re.sub(r"\?.*$", "", url.strip())
-        sp_title = "Spotify Song"
-        sp_thumb = ""
-        sp_uploader = "Spotify"
-        try:
-            encoded_sp = urllib.parse.quote(clean_sp_url, safe=":/")
-            req_sp = urllib.request.Request(f"https://open.spotify.com/oembed?url={encoded_sp}", headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req_sp, timeout=5) as resp:
-                sdata = json.loads(resp.read().decode())
-                sp_title = sdata.get("title") or "Spotify Song"
-                sp_thumb = sdata.get("thumbnail_url") or ""
-                sp_uploader = sdata.get("author_name") or "Spotify"
-        except Exception:
-            try:
-                req_sp2 = urllib.request.Request(clean_sp_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"})
-                with urllib.request.urlopen(req_sp2, timeout=5) as r_sp2:
-                    sp_html = r_sp2.read().decode(errors="ignore")
-                    m = re.search(r'<meta property="og:title" content="([^"]+)"', sp_html)
-                    if m:
-                        sp_title = m.group(1)
-                    m_img = re.search(r'<meta property="og:image" content="([^"]+)"', sp_html)
-                    if m_img:
-                        sp_thumb = m_img.group(1)
-            except Exception:
-                pass
-
-        return {
-            "title": sp_title,
-            "thumbnail": sp_thumb,
+        sp_meta = _fetch_spotify_metadata(url)
+        resp_sp = {
+            "title": sp_meta["title"],
+            "thumbnail": sp_meta["thumbnail"],
             "duration": "Track",
-            "uploader": sp_uploader,
+            "uploader": sp_meta["artist"],
             "extractor": "Spotify",
             "is_audio": True,
             "resolutions": ["320kbps MP3", "192kbps MP3", "128kbps M4A"],
+            "format_sizes": {"mp3": "320kbps MP3", "256k": "256kbps MP3", "192k": "192kbps MP3", "128k": "128kbps MP3", "m4a": "Lossless M4A"},
+            "tunnel_url": _get_public_tunnel_url(),
+            "direct_stream_url": _get_public_tunnel_url(),
         }
+        _set_cached_info(f"RESP:{url}", resp_sp)
+        return resp_sp
 
-    # 3. Standard yt-dlp inspector
+    # 3. Standard yt-dlp inspector (+ Pinterest image pin fallback)
     try:
         with yt_dlp.YoutubeDL(_info_ydl_opts()) as ydl:
             info = ydl.extract_info(url, download=False)
             if "entries" in info:
                 info = info["entries"][0]
-            
+
             _set_cached_info(url, info)
-            if target_url and target_url != url:
-                _set_cached_info(target_url, info)
-            
+            if clean_input != url:
+                _set_cached_info(clean_input, info)
+
             formats = info.get("formats") or []
             duration = info.get("duration") or 0
 
-            # Best audio size estimate
             audio_fmts = [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none"]
             best_a_size = 0
             if audio_fmts:
@@ -2490,9 +2925,6 @@ async def get_info(request: Request, url: Optional[str] = None):
 
             heights = set()
             format_sizes = {}
-            standard_bitrates = {4320: 35000, 2160: 18000, 1440: 9000, 1080: 4200, 720: 2200, 480: 1000, 360: 500, 240: 300, 144: 150}
-            standard_default_mb = {4320: 750, 2160: 350, 1440: 180, 1080: 85, 720: 42, 480: 22, 360: 12, 240: 7, 144: 4}
-
             for f in formats:
                 h = f.get("height")
                 if h and isinstance(h, int) and h >= 144:
@@ -2503,37 +2935,21 @@ async def get_info(request: Request, url: Optional[str] = None):
                         if tbr and duration and duration > 0:
                             sz = int(tbr * 1000 * duration / 8)
                         elif duration and duration > 0:
-                            kbps = _STANDARD_BITRATES.get(h, 2500)
-                            sz = int(kbps * 1000 * duration / 8)
+                            sz = int(_STANDARD_BITRATES.get(h, 2500) * 1000 * duration / 8)
                         else:
                             sz = _STANDARD_DEFAULT_MB.get(h, 45) * 1024 * 1024
                     if f.get("acodec") == "none":
                         sz += best_a_size
                     if str(h) not in format_sizes or sz > format_sizes[str(h)]["bytes"]:
-                        if sz >= 1024 * 1024 * 1024:
-                            lbl = f"{sz / (1024 * 1024 * 1024):.2f} GB"
-                        elif sz >= 1024 * 1024:
-                            lbl = f"{sz / (1024 * 1024):.1f} MB"
-                        else:
-                            lbl = f"{sz / 1024:.0f} KB"
+                        lbl = f"{sz / (1024 * 1024 * 1024):.2f} GB" if sz >= 1024**3 else (f"{sz / (1024 * 1024):.1f} MB" if sz >= 1024**2 else f"{sz / 1024:.0f} KB")
                         format_sizes[str(h)] = {"bytes": sz, "label": lbl}
 
-            # Only populate standard resolution size estimates up to the actual max available height
             max_avail_h = max(heights) if heights else 720
             for std_h, std_kbps in _STANDARD_BITRATES.items():
-                if std_h <= max_avail_h:
-                    if str(std_h) not in format_sizes:
-                        if duration and duration > 0:
-                            calc_sz = int(std_kbps * 1000 * duration / 8)
-                        else:
-                            calc_sz = _STANDARD_DEFAULT_MB.get(std_h, 45) * 1024 * 1024
-                        if calc_sz >= 1024 * 1024 * 1024:
-                            calc_lbl = f"{calc_sz / (1024 * 1024 * 1024):.2f} GB"
-                        elif calc_sz >= 1024 * 1024:
-                            calc_lbl = f"{calc_sz / (1024 * 1024):.1f} MB"
-                        else:
-                            calc_lbl = f"{calc_sz / 1024:.0f} KB"
-                        format_sizes[str(std_h)] = {"bytes": calc_sz, "label": calc_lbl}
+                if std_h <= max_avail_h and str(std_h) not in format_sizes:
+                    calc_sz = int(std_kbps * 1000 * duration / 8) if (duration and duration > 0) else _STANDARD_DEFAULT_MB.get(std_h, 45) * 1024 * 1024
+                    calc_lbl = f"{calc_sz / (1024 * 1024 * 1024):.2f} GB" if calc_sz >= 1024**3 else (f"{calc_sz / (1024 * 1024):.1f} MB" if calc_sz >= 1024**2 else f"{calc_sz / 1024:.0f} KB")
+                    format_sizes[str(std_h)] = {"bytes": calc_sz, "label": calc_lbl}
 
             sorted_resolutions = sorted(list(heights), reverse=True)
             extractor = (info.get("extractor_key") or "Web").capitalize()
@@ -2541,54 +2957,34 @@ async def get_info(request: Request, url: Optional[str] = None):
             is_8k = 4320 in heights or any((f.get("height") or 0) >= 4320 for f in formats)
             is_4k = 2160 in heights or any((f.get("height") or 0) >= 2160 for f in formats)
 
-            # High fidelity MP3 size
             mp3_bytes = (320000 * duration / 8) if duration else (best_a_size or 8 * 1024 * 1024)
-            mp3_lbl = f"{mp3_bytes / (1024 * 1024 * 1024):.2f} GB" if mp3_bytes >= 1024 * 1024 * 1024 else f"{mp3_bytes / (1024 * 1024):.1f} MB"
+            mp3_lbl = f"{mp3_bytes / (1024**3):.2f} GB" if mp3_bytes >= 1024**3 else f"{mp3_bytes / (1024**2):.1f} MB"
             format_sizes["mp3"] = {"bytes": mp3_bytes, "label": mp3_lbl}
 
-            # Lossless M4A size
             m4a_bytes = best_a_size if best_a_size else (128000 * duration / 8 if duration else 5 * 1024 * 1024)
-            m4a_lbl = f"{m4a_bytes / (1024 * 1024 * 1024):.2f} GB" if m4a_bytes >= 1024 * 1024 * 1024 else f"{m4a_bytes / (1024 * 1024):.1f} MB"
+            m4a_lbl = f"{m4a_bytes / (1024**3):.2f} GB" if m4a_bytes >= 1024**3 else f"{m4a_bytes / (1024**2):.1f} MB"
             format_sizes["m4a"] = {"bytes": m4a_bytes, "label": m4a_lbl}
 
-            if "2160" in format_sizes:
-                format_sizes["4k"] = format_sizes["2160"]
-                format_sizes["2160p"] = format_sizes["2160"]
-            if "1440" in format_sizes:
-                format_sizes["1440p"] = format_sizes["1440"]
-                format_sizes["2k"] = format_sizes["1440"]
-            if "1080" in format_sizes:
-                format_sizes["1080p"] = format_sizes["1080"]
-            if "720" in format_sizes:
-                format_sizes["720p"] = format_sizes["720"]
-            if "480" in format_sizes:
-                format_sizes["480p"] = format_sizes["480"]
-            if "360" in format_sizes:
-                format_sizes["360p"] = format_sizes["360"]
+            for k_src, aliases in (("2160", ("4k", "2160p")), ("1440", ("1440p", "2k")), ("1080", ("1080p",)), ("720", ("720p",)), ("480", ("480p",)), ("360", ("360p",))):
+                if k_src in format_sizes:
+                    for al in aliases:
+                        format_sizes[al] = format_sizes[k_src]
 
-            best_fmt = (
-                format_sizes.get("2160p")
-                or format_sizes.get("1080p")
-                or format_sizes.get("1080")
-                or format_sizes.get("720p")
-                or format_sizes.get("360p")
-            )
+            best_fmt = format_sizes.get("2160p") or format_sizes.get("1080p") or format_sizes.get("720p") or format_sizes.get("360p")
             if best_fmt:
                 format_sizes["best"] = best_fmt
 
-            # Simplified string map of format sizes for easy client consumption
             clean_sizes = {k: v["label"] for k, v in format_sizes.items()}
             format_bytes_map = {k: int(v["bytes"]) for k, v in format_sizes.items() if "bytes" in v and v["bytes"]}
 
-            # Dynamic Up Next / Related Feed extraction (Only when explicitly requested, keeping info analysis instant)
             related_feed = []
-            if request.query_params.get("include_related") == "1":
+            if include_related:
                 uploader_name = info.get("uploader") or info.get("channel") or ""
                 video_title = info.get("title") or ""
                 search_query = f"{uploader_name} {video_title}".strip()
                 if search_query:
                     try:
-                        with yt_dlp.YoutubeDL({'extract_flat': True, 'quiet': True}) as rel_ydl:
+                        with yt_dlp.YoutubeDL({"extract_flat": True, "quiet": True}) as rel_ydl:
                             rel_res = rel_ydl.extract_info(f"ytsearch6:{search_query[:40]}", download=False)
                             for re_entry in rel_res.get("entries", []):
                                 re_id = re_entry.get("id")
@@ -2604,7 +3000,6 @@ async def get_info(request: Request, url: Optional[str] = None):
                     except Exception:
                         pass
 
-            # Multi-language audio tracks
             audio_tracks = []
             seen_audio_langs = set()
             for f in formats:
@@ -2636,44 +3031,73 @@ async def get_info(request: Request, url: Optional[str] = None):
                 "direct_stream_url": _get_public_tunnel_url(),
             }
             _set_cached_info(f"RESP:{url}", res_dict)
-            if target_url and target_url != url:
-                _set_cached_info(f"RESP:{target_url}", res_dict)
+            if clean_input != url:
+                _set_cached_info(f"RESP:{clean_input}", res_dict)
             return res_dict
     except Exception as e:
-        err = _clean_error_message(str(e), target_url or url or "")
+        if "No video formats found" in str(e) and ("pinterest." in url_lower or "pin.it" in url_lower):
+            pin = _fetch_pinterest_media(url)
+            if pin:
+                resp_pin = {
+                    "title": pin["title"],
+                    "thumbnail": pin["thumbnail"],
+                    "duration": "Pin Media" if pin["type"] == "video" else "HD Photo",
+                    "uploader": "Pinterest",
+                    "extractor": "Pinterest",
+                    "is_youtube": False,
+                    "is_8k": False,
+                    "is_4k": False,
+                    "resolutions": ["Original HD"] if pin["type"] == "image" else ["1080p Full HD"],
+                    "format_sizes": {"best": "Original HD"},
+                    "tunnel_url": _get_public_tunnel_url(),
+                    "direct_stream_url": _get_public_tunnel_url(),
+                }
+                _set_cached_info(f"RESP:{url}", resp_pin)
+                return resp_pin
+
+        err = _clean_error_message(str(e), url)
         raise HTTPException(status_code=400, detail=err)
 
 
 @app.post("/download")
-async def start_download(req: DownloadRequest, request: Request):
-    client_ip = (
-        request.headers.get("cf-connecting-ip")
-        or (request.headers.get("x-forwarded-for", "").split(",")[0].strip())
-        or (request.client.host if request.client else "127.0.0.1")
-    )
+def start_download(req: DownloadRequest, request: Request):
+    client_ip = _get_real_client_ip(request)
     if not _check_rate_limit(client_ip):
         raise HTTPException(status_code=429, detail="Too many download requests. Please wait a moment.")
 
     extracted = _extract_urls(req.url)
-    target_url = extracted[0] if extracted else req.url.strip()
-    if not target_url or not _is_ssrf_safe_url(target_url, _is_remote_request(request)):
+    raw_url = extracted[0] if extracted else req.url.strip()
+    is_remote = _is_remote_request(request)
+    if not raw_url or not _is_ssrf_safe_url(raw_url, is_remote):
+        raise HTTPException(status_code=400, detail="Please provide a valid, safe public media URL")
+    target_url = _normalize_media_url(raw_url)
+    if not _is_ssrf_safe_url(target_url, is_remote):
         raise HTTPException(status_code=400, detail="Please provide a valid, safe public media URL")
     task_id = _create_task(target_url, req.format)
     _executor.submit(_run_task_worker, task_id, target_url, req.format, req.start_time, req.end_time)
     return {"task_id": task_id}
 
 
+def _stream_image_or_bytes(data_bytes: bytes, filename: str, ext: str, media_type: str, is_head: bool) -> Response:
+    headers = {
+        "Content-Disposition": _safe_content_disposition(filename, ext),
+        "Content-Length": str(len(data_bytes)),
+        "Accept-Ranges": "bytes",
+    }
+    if is_head:
+        return Response(status_code=200, media_type=media_type, headers=headers)
+    return Response(content=data_bytes, status_code=200, media_type=media_type, headers=headers)
+
+
 @app.api_route("/stream", methods=["GET", "HEAD"])
 @app.api_route("/stream.mp4", methods=["GET", "HEAD"])
 @app.api_route("/stream.mp3", methods=["GET", "HEAD"])
 def stream_media(url: str, format: Optional[str] = None, start_time: Optional[str] = None, end_time: Optional[str] = None, audio_lang: Optional[str] = None, request: Request = None):
-    """Zero-disk high-speed chunked stream proxy directly into client Chrome browser or Android app."""
+    """High-speed stream proxy supporting YouTube, Spotify, DPs, Pins, Trims & progressive HTTP 206 seeking."""
+    is_head = bool(request and request.method == "HEAD")
+    is_remote = _is_remote_request(request)
     if request:
-        client_ip = (
-            request.headers.get("cf-connecting-ip")
-            or (request.headers.get("x-forwarded-for", "").split(",")[0].strip())
-            or (request.client.host if request.client else "127.0.0.1")
-        )
+        client_ip = _get_real_client_ip(request)
         if not _check_rate_limit(client_ip):
             raise HTTPException(status_code=429, detail="Rate limit exceeded.")
         if not format and request.url.path.endswith(".mp3"):
@@ -2681,93 +3105,164 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
 
     extracted = _extract_urls(url)
     raw_target = extracted[0] if extracted else url.strip()
-    target_url = _normalize_media_url(raw_target)
-    if not target_url or not _is_ssrf_safe_url(target_url, _is_remote_request(request) if request else False):
+    if not raw_target or not _is_ssrf_safe_url(raw_target, is_remote):
         raise HTTPException(status_code=400, detail="Restricted target URL: Private network access not allowed.")
 
-    info = _get_cached_info(target_url, require_formats=True) or _get_cached_info(url, require_formats=True)
+    target_url = _normalize_media_url(raw_target)
+    if not target_url or not _is_ssrf_safe_url(target_url, is_remote):
+        raise HTTPException(status_code=400, detail="Restricted target URL: Private network access not allowed.")
+
+    fmt_lower = (format or "best").lower()
+    t_lower = target_url.lower()
+
+    # Validate explicit trim range if provided
+    if (start_time and not end_time) or (end_time and not start_time):
+        raise HTTPException(status_code=400, detail="Both start_time and end_time are required for trimming.")
+    if start_time and end_time:
+        try:
+            if _parse_ts_seconds(end_time) <= _parse_ts_seconds(start_time):
+                raise ValueError()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid trim timestamps: end_time must exceed start_time.")
+
+    # Fast-path specialist handlers for Profile DPs, YT Posts, YT Channel Art
+    yt_ch = _extract_youtube_channel_handle(target_url)
+    if yt_ch:
+        ch_data = _fetch_youtube_channel(yt_ch)
+        if not ch_data:
+            raise HTTPException(status_code=400, detail="Could not load YouTube channel branding")
+        av_u, bn_u = ch_data.get("avatar_hd"), ch_data.get("banner_hd")
+        s_name = _clean_filename(ch_data["title"])
+        if fmt_lower == "banner" and bn_u:
+            with _safe_urlopen(urllib.request.Request(bn_u, headers={"User-Agent": _get_random_user_agent()}), timeout=12, is_remote=is_remote) as r:
+                return _stream_image_or_bytes(r.read(), f"{s_name}_Banner", "jpg", "image/jpeg", is_head)
+        if fmt_lower in ("avatar", "thumbnail", "channel avatar (dp hd)") and av_u:
+            with _safe_urlopen(urllib.request.Request(av_u, headers={"User-Agent": _get_random_user_agent()}), timeout=12, is_remote=is_remote) as r:
+                return _stream_image_or_bytes(r.read(), f"{s_name}_Avatar", "jpg", "image/jpeg", is_head)
+        if av_u and bn_u:
+            buf = io.BytesIO()
+            with _safe_urlopen(urllib.request.Request(av_u, headers={"User-Agent": _get_random_user_agent()}), timeout=12, is_remote=is_remote) as r1, \
+                 _safe_urlopen(urllib.request.Request(bn_u, headers={"User-Agent": _get_random_user_agent()}), timeout=12, is_remote=is_remote) as r2:
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+                    z.writestr(f"{s_name}_Avatar_HD.jpg", r1.read())
+                    z.writestr(f"{s_name}_Banner_2560x1440_HD.jpg", r2.read())
+            return _stream_image_or_bytes(buf.getvalue(), f"{s_name}_Branding", "zip", "application/zip", is_head)
+        raise HTTPException(status_code=400, detail="No channel branding image available")
+
+    ig_u = _extract_instagram_username(target_url)
+    if ig_u and not _get_instagram_shortcode(target_url):
+        dp = _fetch_instagram_profile(ig_u)
+        if not dp or not dp.get("hd_pic"):
+            raise HTTPException(status_code=400, detail="Could not load Instagram profile picture")
+        from curl_cffi import requests as cf_req
+        r_dp = cf_req.get(dp["hd_pic"], impersonate="chrome124", headers={"Referer": "https://www.instagram.com/"}, timeout=12)
+        return _stream_image_or_bytes(r_dp.content, f"Instagram_{ig_u}_DP", "jpg", "image/jpeg", is_head)
+
+    tw_u = _extract_twitter_username(target_url)
+    if tw_u and "/status/" not in t_lower:
+        tw = _fetch_twitter_profile(tw_u)
+        if not tw or not tw.get("pic_hd"):
+            raise HTTPException(status_code=400, detail="Could not load Twitter / X profile picture")
+        ext_tw = "png" if ".png" in tw["pic_hd"] else "jpg"
+        with _safe_urlopen(urllib.request.Request(tw["pic_hd"], headers={"User-Agent": _get_random_user_agent()}), timeout=12, is_remote=is_remote) as r:
+            return _stream_image_or_bytes(r.read(), f"Twitter_{tw_u}_DP", ext_tw, f"image/{'png' if ext_tw == 'png' else 'jpeg'}", is_head)
+
+    # Resolve Spotify links into YouTube search target (while keeping Spotify title/artist)
+    sp_meta = None
+    extract_target = target_url
+    if "spotify.com" in t_lower:
+        sp_meta = _fetch_spotify_metadata(target_url)
+        if fmt_lower == "thumbnail" and sp_meta.get("thumbnail"):
+            with _safe_urlopen(urllib.request.Request(sp_meta["thumbnail"], headers={"User-Agent": _get_random_user_agent()}), timeout=10, is_remote=is_remote) as r:
+                return _stream_image_or_bytes(r.read(), _clean_filename(sp_meta["title"]) + "_Cover", "jpg", "image/jpeg", is_head)
+        extract_target = sp_meta["yt_query"]
+        if fmt_lower == "best":
+            fmt_lower = "mp3"
+
+    info = _get_cached_info(extract_target, require_formats=True) or _get_cached_info(url, require_formats=True)
     if not info:
         try:
             with yt_dlp.YoutubeDL(_info_ydl_opts()) as ydl:
-                info = ydl.extract_info(target_url, download=False)
+                info = ydl.extract_info(extract_target, download=False)
                 if "entries" in info:
                     info = info["entries"][0]
-                _set_cached_info(target_url, info)
-                _set_cached_info(url, info)
+                _set_cached_info(extract_target, info)
+                if extract_target == target_url:
+                    _set_cached_info(url, info)
         except Exception as e:
-            err = str(e).replace("ERROR: ", "").replace("[youtube] ", "")
-            raise HTTPException(status_code=400, detail=f"Cannot resolve media stream: {err[:200]}")
+            if "No video formats found" in str(e) and ("pinterest." in t_lower or "pin.it" in t_lower):
+                pin = _fetch_pinterest_media(target_url)
+                if pin and pin.get("url"):
+                    with _safe_urlopen(urllib.request.Request(pin["url"], headers={"User-Agent": _get_random_user_agent()}), timeout=15, is_remote=is_remote) as r:
+                        ct = "video/mp4" if pin["type"] == "video" else f"image/{'png' if pin['ext']=='png' else 'jpeg'}"
+                        return _stream_image_or_bytes(r.read(), _clean_filename(pin["title"]), pin["ext"], ct, is_head)
+            raise HTTPException(status_code=400, detail=f"Cannot resolve media stream: {_clean_error_message(str(e), target_url)}")
 
-    title = info.get("title") or "download"
+    title = (sp_meta["title"] if sp_meta else None) or info.get("title") or "download"
     formats = info.get("formats") or []
-
     safe_name = _clean_filename(title)
-    fmt_lower = (format or "best").lower()
 
-    # Pre-download trimmer fast path (if start_time and end_time provided)
+    # Thumbnail cover download inside /stream
+    if fmt_lower == "thumbnail":
+        thumbs = info.get("thumbnails") or []
+        thumb_u = info.get("thumbnail") or (thumbs[-1].get("url") if thumbs else "")
+        if not thumb_u:
+            raise HTTPException(status_code=400, detail="Cover photo not available")
+        with _safe_urlopen(urllib.request.Request(thumb_u, headers={"User-Agent": _get_random_user_agent()}), timeout=10, is_remote=is_remote) as r:
+            return _stream_image_or_bytes(r.read(), f"{safe_name}_Cover", "jpg", "image/jpeg", is_head)
+
+    # Trimmed stream fast path
     if start_time and end_time and _FFMPEG_PATH:
-        is_audio = fmt_lower in ["mp3", "audio", "m4a"]
+        is_audio = fmt_lower in ("mp3", "audio", "m4a", "wav")
         s_clean = start_time.replace(":", ".")
         e_clean = end_time.replace(":", ".")
+        trim_headers = {
+            "Content-Disposition": _safe_content_disposition(f"{safe_name}_Clip_{s_clean}_to_{e_clean}", "mp3" if is_audio else "mp4"),
+            "Accept-Ranges": "none",
+        }
+        if is_head:
+            return Response(status_code=200, media_type="audio/mpeg" if is_audio else "video/mp4", headers=trim_headers)
+
         if is_audio:
-            author = info.get("artist") or info.get("uploader") or info.get("creator") or "Downloadivo Studio"
-            audio_fmts = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
-            audio_fmts.sort(key=lambda x: x.get("abr") or 0, reverse=True)
+            author = (sp_meta["artist"] if sp_meta else None) or info.get("artist") or info.get("uploader") or "Downloadivo Studio"
+            audio_fmts = sorted([f for f in formats if f.get("acodec") != "none" and f.get("url")], key=lambda x: x.get("abr") or 0, reverse=True)
             chosen_a = audio_fmts[0] if audio_fmts else (formats[-1] if formats else {})
-            src_url = chosen_a.get("url")
-            a_ua = chosen_a.get("http_headers", {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
             cmd = [
-                _FFMPEG_PATH,
-                "-y",
-                "-loglevel", "error",
-                "-reconnect", "1",
-                "-reconnect_at_eof", "1",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "5",
-                "-headers", f"User-Agent: {a_ua}\r\n",
-                "-ss", start_time,
-                "-to", end_time,
-                "-i", src_url,
-                "-vn",
-                "-c:a", "libmp3lame",
-                "-b:a", "320k",
-                "-metadata", f"title={title}",
-                "-metadata", f"artist={author}",
-                "-id3v2_version", "3",
-                "-write_id3v1", "1",
-                "-f", "mp3",
-                "pipe:1"
+                _FFMPEG_PATH, "-y", "-loglevel", "error", "-rw_timeout", "15000000",
+                "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                "-headers", _format_ffmpeg_headers(chosen_a.get("http_headers")),
+                "-ss", start_time, "-to", end_time, "-i", chosen_a.get("url", ""),
+                "-vn", "-c:a", "libmp3lame", "-b:a", "320k",
+                "-metadata", f"title={title}", "-metadata", f"artist={author}",
+                "-id3v2_version", "3", "-write_id3v1", "1", "-f", "mp3", "pipe:1",
             ]
             media_type = "audio/mpeg"
         else:
             prog = [f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("url")]
             if prog:
                 src_fmt = prog[-1]
-                src_url = src_fmt["url"]
-                src_ua = src_fmt.get("http_headers", {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
                 cmd = [
-                    _FFMPEG_PATH, "-y", "-loglevel", "error",
+                    _FFMPEG_PATH, "-y", "-loglevel", "error", "-rw_timeout", "15000000",
                     "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                    "-headers", f"User-Agent: {src_ua}\r\n",
-                    "-ss", start_time, "-to", end_time, "-i", src_url,
-                    "-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"
+                    "-headers", _format_ffmpeg_headers(src_fmt.get("http_headers")),
+                    "-ss", start_time, "-to", end_time, "-i", src_fmt["url"],
+                    "-c", "copy", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1",
                 ]
             else:
-                video_fmts = [f for f in formats if f.get("vcodec") != "none" and f.get("url")]
-                audio_fmts = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
-                v_f = video_fmts[-1] if video_fmts else (formats[-1] if formats else {})
-                a_f = audio_fmts[-1] if audio_fmts else v_f
-                v_ua = v_f.get("http_headers", {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-                a_ua = a_f.get("http_headers", {}).get("User-Agent") or v_ua
+                v_fmts = [f for f in formats if f.get("vcodec") != "none" and f.get("url")]
+                a_fmts = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
+                v_f = v_fmts[-1] if v_fmts else (formats[-1] if formats else {})
+                a_f = a_fmts[-1] if a_fmts else v_f
                 cmd = [
-                    _FFMPEG_PATH, "-y", "-loglevel", "error",
+                    _FFMPEG_PATH, "-y", "-loglevel", "error", "-rw_timeout", "15000000",
                     "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                    "-headers", f"User-Agent: {v_ua}\r\n",
+                    "-headers", _format_ffmpeg_headers(v_f.get("http_headers")),
                     "-ss", start_time, "-to", end_time, "-i", v_f.get("url", ""),
+                    "-rw_timeout", "15000000",
                     "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
-                    "-headers", f"User-Agent: {a_ua}\r\n",
+                    "-headers", _format_ffmpeg_headers(a_f.get("http_headers")),
                     "-ss", start_time, "-to", end_time, "-i", a_f.get("url", ""),
-                    "-c:v", "copy", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1"
+                    "-c:v", "copy", "-c:a", "aac", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", "pipe:1",
                 ]
             media_type = "video/mp4"
 
@@ -2782,77 +3277,53 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
             finally:
                 if proc.poll() is None:
                     proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
 
-        return StreamingResponse(
-            iter_trimmed_pipe(),
-            media_type=media_type,
-            headers={
-                "Content-Disposition": _safe_content_disposition(f"{safe_name}_Clip_{s_clean}_to_{e_clean}", "mp3" if is_audio else "mp4"),
-                "Accept-Ranges": "bytes",
-            }
-        )
+        return StreamingResponse(iter_trimmed_pipe(), media_type=media_type, headers=trim_headers)
 
     # 1. Audio stream requested (MP3 / M4A / WAV / Bitrates)
-    if fmt_lower in ["mp3", "audio", "m4a", "wav", "320k", "256k", "192k", "128k"]:
-        audio_fmts = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
-        audio_fmts.sort(key=lambda x: (x.get("abr") or x.get("tbr") or 0), reverse=True)
+    if fmt_lower in ("mp3", "audio", "m4a", "wav", "320k", "256k", "192k", "128k"):
+        audio_fmts = sorted([f for f in formats if f.get("acodec") != "none" and f.get("url")], key=lambda x: (x.get("abr") or x.get("tbr") or 0), reverse=True)
         if not audio_fmts:
             raise HTTPException(status_code=400, detail="No audio stream available")
         chosen_a_fmt = audio_fmts[0]
         direct_url = chosen_a_fmt["url"]
-        a_ua = chosen_a_fmt.get("http_headers", {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
 
         dur_sec = info.get("duration") or 0
-        bitrate_kbps = 320
-        if fmt_lower == "256k": bitrate_kbps = 256
-        elif fmt_lower == "192k": bitrate_kbps = 192
-        elif fmt_lower == "128k": bitrate_kbps = 128
-
+        bitrate_kbps = 256 if fmt_lower == "256k" else (192 if fmt_lower == "192k" else (128 if fmt_lower == "128k" else 320))
         audio_ext = "m4a" if fmt_lower == "m4a" else ("wav" if fmt_lower == "wav" else "mp3")
         media_type = "audio/mp4" if audio_ext == "m4a" else ("audio/wav" if audio_ext == "wav" else "audio/mpeg")
-
-        audio_expected_bytes = int(bitrate_kbps * 1000 * dur_sec / 8) if dur_sec else (int(chosen_a_fmt.get("filesize") or chosen_a_fmt.get("filesize_approx") or 0))
-        audio_headers = {
-            "Content-Disposition": _safe_content_disposition(safe_name, audio_ext),
-            "Accept-Ranges": "bytes",
-            "X-Expected-Total-Bytes": str(audio_expected_bytes),
-            "X-Total-Content-Length": str(audio_expected_bytes),
-        }
+        audio_expected_bytes = int(bitrate_kbps * 1000 * dur_sec / 8) if dur_sec else int(chosen_a_fmt.get("filesize") or chosen_a_fmt.get("filesize_approx") or 0)
 
         if _FFMPEG_PATH:
-            author = info.get("artist") or info.get("uploader") or info.get("creator") or "Downloadivo Studio"
+            audio_headers = {
+                "Content-Disposition": _safe_content_disposition(safe_name, audio_ext),
+                "Accept-Ranges": "none",
+                "X-Expected-Total-Bytes": str(audio_expected_bytes),
+            }
+            if is_head:
+                return Response(status_code=200, media_type=media_type, headers=audio_headers)
+
+            author = (sp_meta["artist"] if sp_meta else None) or info.get("artist") or info.get("uploader") or info.get("creator") or "Downloadivo Studio"
             cmd = [
-                _FFMPEG_PATH,
-                "-y",
-                "-loglevel", "error",
-                "-probesize", "65536",
-                "-analyzeduration", "500000",
-                "-fflags", "+nobuffer+fastseek",
-                "-flags", "low_delay",
-                "-reconnect", "1",
-                "-reconnect_at_eof", "1",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "5",
-                "-headers", f"User-Agent: {a_ua}\r\n",
-                "-i", direct_url,
-                "-vn",
+                _FFMPEG_PATH, "-y", "-loglevel", "error", "-rw_timeout", "15000000",
+                "-probesize", "65536", "-analyzeduration", "500000",
+                "-fflags", "+nobuffer+fastseek", "-flags", "low_delay",
+                "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                "-headers", _format_ffmpeg_headers(chosen_a_fmt.get("http_headers")),
+                "-i", direct_url, "-vn",
             ]
             if audio_ext == "wav":
                 cmd += ["-c:a", "pcm_s16le", "-f", "wav", "pipe:1"]
             elif audio_ext == "m4a":
                 cmd += ["-c:a", "aac", "-b:a", f"{bitrate_kbps}k", "-f", "mp4", "-movflags", "frag_keyframe+empty_moov+default_base_moof", "pipe:1"]
             else:
-                cmd += [
-                    "-c:a", "libmp3lame",
-                    "-b:a", f"{bitrate_kbps}k",
-                    "-metadata", f"title={title}",
-                    "-metadata", f"artist={author}",
-                    "-id3v2_version", "3",
-                    "-write_id3v1", "1",
-                    "-f", "mp3",
-                    "pipe:1"
-                ]
-            def iter_mp3_pipe():
+                cmd += ["-c:a", "libmp3lame", "-b:a", f"{bitrate_kbps}k", "-metadata", f"title={title}", "-metadata", f"artist={author}", "-id3v2_version", "3", "-write_id3v1", "1", "-f", "mp3", "pipe:1"]
+
+            def iter_audio_pipe():
                 proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=512 * 1024)
                 try:
                     while True:
@@ -2863,123 +3334,121 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
                 finally:
                     if proc.poll() is None:
                         proc.kill()
+                    try:
+                        proc.wait(timeout=3)
+                    except Exception:
+                        pass
 
-            return StreamingResponse(
-                iter_mp3_pipe(),
-                media_type="audio/mpeg",
-                headers=audio_headers
-            )
+            return StreamingResponse(iter_audio_pipe(), media_type=media_type, headers=audio_headers)
 
-        def iter_audio():
-            import requests
-            with requests.get(direct_url, stream=True, timeout=30, headers=chosen_a_fmt.get("http_headers") or {"User-Agent": a_ua}) as r:
-                for chunk in r.iter_content(chunk_size=1024 * 512):
+        # No FFmpeg: direct upstream audio stream with real extension & headers
+        import requests
+        raw_ext = chosen_a_fmt.get("ext") or "m4a"
+        raw_ct = "audio/webm" if raw_ext == "webm" else "audio/mp4"
+        req_hdrs = dict(chosen_a_fmt.get("http_headers") or {"User-Agent": _get_random_user_agent()})
+        r_up = requests.get(direct_url, stream=True, timeout=(10, 30), headers=req_hdrs)
+        if r_up.status_code >= 400:
+            r_up.close()
+            raise HTTPException(status_code=502, detail=f"Upstream audio returned HTTP {r_up.status_code}")
+        up_hdrs = {"Content-Disposition": _safe_content_disposition(safe_name, raw_ext), "Accept-Ranges": r_up.headers.get("Accept-Ranges", "none")}
+        if r_up.headers.get("Content-Length"):
+            up_hdrs["Content-Length"] = r_up.headers["Content-Length"]
+        if is_head:
+            r_up.close()
+            return Response(status_code=200, media_type=raw_ct, headers=up_hdrs)
+
+        def iter_raw_audio():
+            try:
+                for chunk in r_up.iter_content(chunk_size=256 * 1024):
                     if chunk:
                         yield chunk
+            finally:
+                r_up.close()
 
-        return StreamingResponse(
-            iter_audio(),
-            media_type="audio/mpeg",
-            headers=audio_headers
-        )
+        return StreamingResponse(iter_raw_audio(), media_type=raw_ct, headers=up_hdrs)
 
     # 2. Video stream requested
-    video_fmts = [f for f in formats if f.get("vcodec") != "none" and f.get("url")]
     def _v_score(f):
         h = f.get("height") or 0
         vcodec = (f.get("vcodec") or "").lower()
         is_avc = 1 if ("avc" in vcodec or "h264" in vcodec) else 0
         tbr = f.get("tbr") or 0
         return (h, is_avc, tbr)
-    video_fmts.sort(key=_v_score)
-    audio_fmts = [f for f in formats if f.get("acodec") != "none" and f.get("url")]
-    audio_fmts.sort(key=lambda x: (x.get("abr") or x.get("tbr") or 0))
-    prog = [f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("url")]
-    prog.sort(key=lambda x: (x.get("height") or 0, x.get("tbr") or 0))
 
-    # 1. Fast progressive stream candidate (matching requested resolution if available)
+    video_fmts = sorted([f for f in formats if f.get("vcodec") != "none" and f.get("url")], key=_v_score)
+    audio_fmts = sorted([f for f in formats if f.get("acodec") != "none" and f.get("url")], key=lambda x: (x.get("abr") or x.get("tbr") or 0))
+    prog = sorted([f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("url")], key=lambda x: (x.get("height") or 0, x.get("tbr") or 0))
+
+    max_dash_h = (video_fmts[-1].get("height") or 0) if video_fmts else 0
+    max_prog_h = (prog[-1].get("height") or 0) if prog else 0
+
     chosen_prog_fmt = None
     if prog:
-        if fmt_lower in ["720p", "720"]:
-            matches_720 = [f for f in prog if (f.get("height") or 0) == 720]
-            if matches_720: chosen_prog_fmt = matches_720[-1]
-        elif fmt_lower in ["480p", "480"]:
-            matches_480 = [f for f in prog if (f.get("height") or 0) == 480]
-            if matches_480: chosen_prog_fmt = matches_480[-1]
-        elif fmt_lower in ["360p", "360"]:
-            matches_360 = [f for f in prog if (f.get("height") or 0) == 360]
-            if matches_360: chosen_prog_fmt = matches_360[-1]
-        elif fmt_lower in ["240p", "240"]:
-            matches_240 = [f for f in prog if (f.get("height") or 0) <= 240]
-            if matches_240: chosen_prog_fmt = matches_240[-1]
-        elif fmt_lower in ["144p", "144"]:
-            matches_144 = [f for f in prog if (f.get("height") or 0) <= 144]
-            if matches_144: chosen_prog_fmt = matches_144[-1]
-        elif fmt_lower in ["stream", "auto", "default"]:
-            # Rapid inline mobile stream preview with native seeking
-            chosen_prog_fmt = prog[-1] if prog else None
+        if fmt_lower in ("720p", "720"):
+            m = [f for f in prog if (f.get("height") or 0) == 720]
+            if m:
+                chosen_prog_fmt = m[-1]
+        elif fmt_lower in ("480p", "480"):
+            m = [f for f in prog if (f.get("height") or 0) == 480]
+            if m:
+                chosen_prog_fmt = m[-1]
+        elif fmt_lower in ("360p", "360"):
+            m = [f for f in prog if (f.get("height") or 0) == 360]
+            if m:
+                chosen_prog_fmt = m[-1]
+        elif fmt_lower in ("240p", "240"):
+            m = [f for f in prog if (f.get("height") or 0) <= 240]
+            if m:
+                chosen_prog_fmt = m[-1]
+        elif fmt_lower in ("144p", "144"):
+            m = [f for f in prog if (f.get("height") or 0) <= 144]
+            if m:
+                chosen_prog_fmt = m[-1]
+        elif fmt_lower in ("stream", "auto", "default"):
+            chosen_prog_fmt = prog[-1]
 
-    # Online player stream mode: if progressive stream exists, prioritize it for instant seeking & zero lag
     is_online_play = bool(request and request.query_params.get("online") == "true")
-    is_youtube = ("youtube.com" in (target_url or url).lower() or "youtu.be" in (target_url or url).lower())
-    if not is_youtube and prog:
-        # Non-YouTube platforms (Instagram, TikTok, Twitter/X, Facebook) have complete progressive MP4s with audio
+    is_youtube = "youtube.com" in t_lower or "youtu.be" in t_lower
+    if not is_youtube and prog and not (max_dash_h > max_prog_h and fmt_lower in ("1080p", "1080", "2k", "1440p", "4k", "2160p", "8k", "4320p")):
         chosen_prog_fmt = prog[-1]
-    elif is_online_play and prog and fmt_lower in ["best", "stream", "auto", "default", ""]:
+    elif is_online_play and prog and fmt_lower in ("best", "stream", "auto", "default", ""):
         chosen_prog_fmt = prog[-1]
-    elif fmt_lower in ["best", "auto", "default", ""] and prog and (prog[-1].get("height") or 0) >= 720:
+    elif fmt_lower in ("best", "auto", "default", "") and prog and max_prog_h >= max_dash_h:
         chosen_prog_fmt = prog[-1]
 
-    use_ffmpeg_mux = False
-    chosen_v_fmt = None
-    # Select audio track matching requested audio_lang, or default to Hindi / best audio
     chosen_a_fmt = None
     if audio_lang:
         al_clean = audio_lang.lower().strip()
         for f in audio_fmts:
-            flang = (f.get("language") or "").lower()
-            fnote = (f.get("format_note") or "").lower()
-            if al_clean == flang or al_clean in fnote:
+            if al_clean == (f.get("language") or "").lower() or al_clean in (f.get("format_note") or "").lower():
                 chosen_a_fmt = f
                 break
     if not chosen_a_fmt:
         hindi_audio = [f for f in audio_fmts if (f.get("language") or "").lower() in ("hi", "hin", "hindi") or "hindi" in (f.get("format_note") or "").lower()]
         if hindi_audio:
-            chosen_a_fmt = hindi_audio[0]
+            chosen_a_fmt = hindi_audio[-1]
         else:
             m4a_audio = [f for f in audio_fmts if "mp4a" in (f.get("acodec") or "") or f.get("ext") == "m4a"]
-            chosen_a_fmt = m4a_audio[0] if m4a_audio else (audio_fmts[-1] if audio_fmts else None)
+            chosen_a_fmt = m4a_audio[-1] if m4a_audio else (audio_fmts[-1] if audio_fmts else None)
 
-    # Use FFmpeg muxer for high quality streams (1080p, 1440p, 4K, 8K) or when no matching progressive stream exists
+    use_ffmpeg_mux = False
+    chosen_v_fmt = None
     if video_fmts and chosen_a_fmt and _FFMPEG_PATH and not chosen_prog_fmt:
         use_ffmpeg_mux = True
-        if fmt_lower in ["best", "original"]:
-            chosen_v_fmt = video_fmts[-1]
-        elif fmt_lower in ["8k", "4320p", "4320"]:
-            chosen_v_fmt = video_fmts[-1]
-        elif fmt_lower in ["4k", "2160p", "2160"]:
-            matches = [f for f in video_fmts if (f.get("height") or 0) <= 2160]
-            chosen_v_fmt = matches[-1] if matches else video_fmts[-1]
-        elif fmt_lower in ["2k", "1440p", "1440"]:
-            matches = [f for f in video_fmts if (f.get("height") or 0) <= 1440]
-            chosen_v_fmt = matches[-1] if matches else video_fmts[-1]
-        elif fmt_lower in ["1080p", "1080"]:
-            matches = [f for f in video_fmts if (f.get("height") or 0) <= 1080]
-            chosen_v_fmt = matches[-1] if matches else video_fmts[-1]
-        elif fmt_lower in ["720p", "720"]:
-            matches = [f for f in video_fmts if (f.get("height") or 0) <= 720]
-            chosen_v_fmt = matches[-1] if matches else video_fmts[-1]
-        elif fmt_lower in ["480p", "480"]:
-            matches = [f for f in video_fmts if (f.get("height") or 0) <= 480]
-            chosen_v_fmt = matches[-1] if matches else video_fmts[-1]
-        elif fmt_lower in ["360p", "360"]:
-            matches = [f for f in video_fmts if (f.get("height") or 0) <= 360]
-            chosen_v_fmt = matches[-1] if matches else video_fmts[-1]
-        elif fmt_lower in ["240p", "240"]:
-            matches = [f for f in video_fmts if (f.get("height") or 0) <= 240]
-            chosen_v_fmt = matches[-1] if matches else video_fmts[-1]
-        elif fmt_lower in ["144p", "144"]:
-            matches = [f for f in video_fmts if (f.get("height") or 0) <= 144]
+        cap_map = {
+            "8k": 4320, "4320p": 4320, "4320": 4320,
+            "4k": 2160, "2160p": 2160, "2160": 2160,
+            "2k": 1440, "1440p": 1440, "1440": 1440,
+            "1080p": 1080, "1080": 1080,
+            "720p": 720, "720": 720,
+            "480p": 480, "480": 480,
+            "360p": 360, "360": 360,
+            "240p": 240, "240": 240,
+            "144p": 144, "144": 144,
+        }
+        if fmt_lower in cap_map:
+            cap_h = cap_map[fmt_lower]
+            matches = [f for f in video_fmts if (f.get("height") or 0) <= cap_h]
             chosen_v_fmt = matches[-1] if matches else video_fmts[-1]
         else:
             chosen_v_fmt = video_fmts[-1]
@@ -2991,82 +3460,56 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
             chosen_v_fmt = video_fmts[-1]
             use_ffmpeg_mux = bool(_FFMPEG_PATH and chosen_a_fmt)
 
-    # Calculate estimated byte size for video stream
     dur_sec = info.get("duration") or 0
     best_a_size = (chosen_a_fmt.get("filesize") or chosen_a_fmt.get("filesize_approx") or (int(128000 * dur_sec / 8) if dur_sec else 0)) if chosen_a_fmt else 0
-
     expected_video_bytes = 0
     if use_ffmpeg_mux and chosen_v_fmt:
-        v_sz = chosen_v_fmt.get("filesize") or chosen_v_fmt.get("filesize_approx") or 0
-        expected_video_bytes = int(v_sz + best_a_size)
+        expected_video_bytes = int((chosen_v_fmt.get("filesize") or chosen_v_fmt.get("filesize_approx") or 0) + best_a_size)
     elif chosen_prog_fmt:
         expected_video_bytes = int(chosen_prog_fmt.get("filesize") or chosen_prog_fmt.get("filesize_approx") or 0)
     if not expected_video_bytes and formats:
         expected_video_bytes = int(formats[-1].get("filesize") or formats[-1].get("filesize_approx") or 0)
-
-    # Guaranteed realistic non-zero byte size for progress reporting on Android
     if not expected_video_bytes or expected_video_bytes <= 0:
         h = (chosen_v_fmt.get("height") if chosen_v_fmt else 0) or (chosen_prog_fmt.get("height") if chosen_prog_fmt else 0) or 720
         kbps = _STANDARD_BITRATES.get(h, 2500)
-        dur_val = info.get("duration") or 0
-        if dur_val and dur_val > 0:
-            expected_video_bytes = int((kbps * 1000 * dur_val) / 8)
-        else:
-            expected_video_bytes = _STANDARD_DEFAULT_MB.get(h, 35) * 1024 * 1024
-
-    video_headers = {
-        "Content-Disposition": _safe_content_disposition(safe_name, "mp4"),
-        "Accept-Ranges": "bytes",
-        "X-Expected-Total-Bytes": str(expected_video_bytes),
-        "X-Total-Content-Length": str(expected_video_bytes),
-    }
+        expected_video_bytes = int((kbps * 1000 * dur_sec) / 8) if dur_sec else (_STANDARD_DEFAULT_MB.get(h, 35) * 1024 * 1024)
 
     if use_ffmpeg_mux and chosen_v_fmt and chosen_a_fmt:
+        mux_headers = {
+            "Content-Disposition": _safe_content_disposition(safe_name, "mp4"),
+            "Accept-Ranges": "none",
+            "X-Expected-Total-Bytes": str(expected_video_bytes),
+        }
+        if is_head:
+            return Response(status_code=200, media_type="video/mp4", headers=mux_headers)
+
         chosen_v = chosen_v_fmt["url"]
         chosen_a = chosen_a_fmt["url"]
-        v_ua = chosen_v_fmt.get("http_headers", {}).get("User-Agent") or "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
-        a_ua = chosen_a_fmt.get("http_headers", {}).get("User-Agent") or v_ua
         can_copy_audio = bool("mp4a" in (chosen_a_fmt.get("acodec") or "") or chosen_a_fmt.get("ext") == "m4a")
-
-        ss_seek = None
-        if request:
-            ss_seek = request.query_params.get("ss") or request.query_params.get("start_time")
-        if not ss_seek:
-            ss_seek = start_time
+        ss_seek = (request.query_params.get("ss") or request.query_params.get("start_time")) if request else None
+        ss_seek = ss_seek or start_time
+        v_input_args = ["-ss", str(ss_seek)] if ss_seek else []
+        a_input_args = ["-ss", str(ss_seek)] if ss_seek else []
 
         def iter_ffmpeg_pipe():
-            v_input_args = ["-ss", str(ss_seek)] if ss_seek else []
-            a_input_args = ["-ss", str(ss_seek)] if ss_seek else []
             cmd = [
-                _FFMPEG_PATH,
-                "-y",
-                "-loglevel", "error",
-                "-probesize", "524288",
-                "-analyzeduration", "1000000",
-                "-fflags", "+nobuffer+genpts+discardcorrupt",
-                "-avoid_negative_ts", "make_zero",
+                _FFMPEG_PATH, "-y", "-loglevel", "error", "-rw_timeout", "15000000",
+                "-probesize", "524288", "-analyzeduration", "1000000",
+                "-fflags", "+nobuffer+genpts+discardcorrupt", "-avoid_negative_ts", "make_zero",
                 "-max_interleave_delta", "100000",
-                "-reconnect", "1",
-                "-reconnect_at_eof", "1",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "5",
-                "-headers", f"User-Agent: {v_ua}\r\n",
+                "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                "-headers", _format_ffmpeg_headers(chosen_v_fmt.get("http_headers")),
             ] + v_input_args + [
                 "-i", chosen_v,
-                "-reconnect", "1",
-                "-reconnect_at_eof", "1",
-                "-reconnect_streamed", "1",
-                "-reconnect_delay_max", "5",
-                "-headers", f"User-Agent: {a_ua}\r\n",
+                "-rw_timeout", "15000000",
+                "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
+                "-headers", _format_ffmpeg_headers(chosen_a_fmt.get("http_headers")),
             ] + a_input_args + [
                 "-i", chosen_a,
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-c:v", "copy",
-                "-c:a", "copy" if can_copy_audio else "aac",
+                "-map", "0:v:0", "-map", "1:a:0",
+                "-c:v", "copy", "-c:a", "copy" if can_copy_audio else "aac",
                 "-movflags", "frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset",
-                "-f", "mp4",
-                "pipe:1"
+                "-f", "mp4", "pipe:1",
             ]
             proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=512 * 1024)
             try:
@@ -3078,85 +3521,72 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
             finally:
                 if proc.poll() is None:
                     proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except Exception:
+                    pass
 
-        return StreamingResponse(
-            iter_ffmpeg_pipe(),
-            media_type="video/mp4",
-            headers=video_headers
-        )
+        return StreamingResponse(iter_ffmpeg_pipe(), media_type="video/mp4", headers=mux_headers)
 
-    # Fast progressive stream path (HTTP 200 / 206 with native range seeking)
-    if chosen_prog_fmt:
-        chosen_url = chosen_prog_fmt["url"]
-        p_headers = dict(chosen_prog_fmt.get("http_headers") or {})
-
-        resp_headers = dict(video_headers)
-        resp_headers["Accept-Ranges"] = "bytes"
-        status_code = 200
-
-        range_header = request.headers.get("range") if request else None
-        if range_header:
-            p_headers["Range"] = range_header
-            status_code = 206
-            if expected_video_bytes > 0 and range_header.startswith("bytes="):
-                range_val = range_header[6:].strip()
-                if range_val.endswith("-"):
-                    start_b = int(range_val[:-1]) if range_val[:-1].isdigit() else 0
-                    end_b = expected_video_bytes - 1
-                elif "-" in range_val:
-                    parts = range_val.split("-")
-                    start_b = int(parts[0]) if parts[0].isdigit() else 0
-                    end_b = int(parts[1]) if parts[1].isdigit() else expected_video_bytes - 1
-                else:
-                    start_b, end_b = 0, expected_video_bytes - 1
-                resp_headers["Content-Range"] = f"bytes {start_b}-{end_b}/{expected_video_bytes}"
-
-        def iter_stream():
-            import requests
-            try:
-                with requests.get(chosen_url, stream=True, timeout=30, headers=p_headers) as r:
-                    for chunk in r.iter_content(chunk_size=1024 * 256):
-                        if chunk:
-                            yield chunk
-            except (ConnectionError, Exception):
-                pass
-
-        return StreamingResponse(
-            iter_stream(),
-            status_code=status_code,
-            media_type="video/mp4",
-            headers=resp_headers
-        )
-
-    # 4. Fallback direct stream
-    fallback_fmt = formats[-1] if formats else None
-    if not fallback_fmt or not fallback_fmt.get("url"):
+    # Progressive / Direct HTTP Proxy Path with Real Upstream Headers & Range Fidelity
+    stream_fmt = chosen_prog_fmt or (formats[-1] if formats else None)
+    if not stream_fmt or not stream_fmt.get("url"):
         raise HTTPException(status_code=400, detail="Could not resolve media stream URL")
 
-    fallback_url = fallback_fmt["url"]
-    fb_headers = dict(fallback_fmt.get("http_headers") or {})
+    chosen_url = stream_fmt["url"]
+    p_headers = dict(stream_fmt.get("http_headers") or {"User-Agent": _get_random_user_agent()})
+    p_headers["Accept-Encoding"] = "identity"
+    range_header = request.headers.get("range") if request else None
+    if range_header:
+        p_headers["Range"] = range_header
 
-    def iter_fallback():
-        import requests
-        with requests.get(fallback_url, stream=True, timeout=30, headers=fb_headers) as r:
-            for chunk in r.iter_content(chunk_size=1024 * 512):
+    import requests
+    try:
+        upstream_resp = requests.get(chosen_url, stream=True, timeout=(10, 30), headers=p_headers)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Upstream media connection failed: {str(e)[:120]}")
+
+    if upstream_resp.status_code >= 400:
+        st = upstream_resp.status_code
+        upstream_resp.close()
+        raise HTTPException(status_code=502, detail=f"Upstream media rejected request (HTTP {st})")
+
+    resp_headers = {
+        "Content-Disposition": _safe_content_disposition(safe_name, stream_fmt.get("ext") or "mp4"),
+        "Accept-Ranges": upstream_resp.headers.get("Accept-Ranges", "bytes" if upstream_resp.status_code == 206 else "none"),
+    }
+    if upstream_resp.headers.get("Content-Length"):
+        resp_headers["Content-Length"] = upstream_resp.headers["Content-Length"]
+    if upstream_resp.headers.get("Content-Range"):
+        resp_headers["Content-Range"] = upstream_resp.headers["Content-Range"]
+    if expected_video_bytes > 0:
+        resp_headers["X-Expected-Total-Bytes"] = str(expected_video_bytes)
+
+    if is_head:
+        st_code = upstream_resp.status_code
+        upstream_resp.close()
+        return Response(status_code=st_code, media_type="video/mp4", headers=resp_headers)
+
+    def iter_upstream_body():
+        try:
+            for chunk in upstream_resp.iter_content(chunk_size=256 * 1024):
                 if chunk:
                     yield chunk
+        finally:
+            upstream_resp.close()
 
-    return StreamingResponse(
-        iter_fallback(),
-        media_type="video/mp4",
-        headers=video_headers
-    )
+    return StreamingResponse(iter_upstream_body(), status_code=upstream_resp.status_code, media_type="video/mp4", headers=resp_headers)
 
 
 @app.get("/status/{task_id}")
-async def get_status(task_id: str):
+def get_status(task_id: str):
     with _lock:
         if task_id not in downloads:
             raise HTTPException(status_code=404, detail="Task not found")
-        data = dict(downloads[task_id])
-    if data.get("status") not in ["done", "error", "cancelled"]:
+        raw = dict(downloads[task_id])
+    # Strip internal server-only fields from public response
+    data = {k: v for k, v in raw.items() if not k.startswith("_") and k != "file_path"}
+    if data.get("status") not in ("done", "error", "cancelled"):
         elapsed = max(0.1, time.time() - data.get("start_ts", time.time()))
         data["elapsed_sec"] = round(elapsed, 1)
         data["elapsed_str"] = _format_duration(elapsed)
@@ -3164,36 +3594,46 @@ async def get_status(task_id: str):
 
 
 @app.post("/cancel/{task_id}")
-async def cancel_task(task_id: str):
+def cancel_task(task_id: str):
     with _lock:
-        if task_id in downloads:
-            if downloads[task_id]["status"] not in ["done", "error"]:
-                downloads[task_id]["status"] = "cancelled"
-                downloads[task_id]["error"] = "Cancelled by user"
-            return {"status": "cancelled", "task_id": task_id}
-    raise HTTPException(status_code=404, detail="Task not found")
+        if task_id not in downloads:
+            raise HTTPException(status_code=404, detail="Task not found")
+        if downloads[task_id]["status"] not in ("done", "error"):
+            downloads[task_id]["status"] = "cancelled"
+            downloads[task_id]["error"] = "Cancelled by user"
+    _kill_task_procs(task_id)
+    return {"status": "cancelled", "task_id": task_id}
 
 
 @app.get("/downloads")
 def list_downloads():
     files_data = []
     try:
-        for f in sorted(DOWNLOAD_DIR.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True):
-            if f.is_file():
-                stat = f.stat()
-                ext = f.suffix.lower().replace(".", "")
-                is_video = ext in ["mp4", "mkv", "webm", "avi", "mov", "flv"]
-                is_audio = ext in ["mp3", "m4a", "flac", "wav", "aac", "opus", "ogg"]
-                files_data.append({
-                    "name": f.name,
-                    "size": stat.st_size,
-                    "size_str": _format_size(stat.st_size),
-                    "ext": ext.upper(),
-                    "is_video": is_video,
-                    "is_audio": is_audio,
-                    "mtime": stat.st_mtime,
-                    "date_str": datetime.fromtimestamp(stat.st_mtime).strftime("%d %b %Y, %H:%M"),
-                })
+        entries = []
+        for f in DOWNLOAD_DIR.iterdir():
+            try:
+                if not f.is_file():
+                    continue
+                fname_l = f.name.lower()
+                if f.name.startswith(".") or fname_l in ("cookies.txt", "youtube_cookies.txt") or fname_l.endswith((".gitkeep", ".part", ".ytdl", ".aria2")) or ".temp." in fname_l:
+                    continue
+                st = f.stat()
+                entries.append((f, st))
+            except FileNotFoundError:
+                continue
+        entries.sort(key=lambda pair: pair[1].st_mtime, reverse=True)
+        for f, stat in entries:
+            ext = f.suffix.lower().replace(".", "")
+            files_data.append({
+                "name": f.name,
+                "size": stat.st_size,
+                "size_str": _format_size(stat.st_size),
+                "ext": ext.upper(),
+                "is_video": ext in ("mp4", "mkv", "webm", "avi", "mov", "flv"),
+                "is_audio": ext in ("mp3", "m4a", "flac", "wav", "aac", "opus", "ogg"),
+                "mtime": stat.st_mtime,
+                "date_str": datetime.fromtimestamp(stat.st_mtime).strftime("%d %b %Y, %H:%M"),
+            })
     except Exception as e:
         print("Error listing downloads:", e)
     return files_data
@@ -3202,7 +3642,7 @@ def list_downloads():
 @app.api_route("/file/{task_id}", methods=["GET", "HEAD"])
 @app.api_route("/download-file/{task_id}", methods=["GET", "HEAD"])
 def download_file_by_id(task_id: str, request: Request):
-    """Direct streaming FileResponse for mobile and remote browsers worldwide."""
+    """Direct streaming FileResponse strictly scoped to the requesting task_id."""
     target_path: Optional[Path] = None
     filename: Optional[str] = None
 
@@ -3213,50 +3653,30 @@ def download_file_by_id(task_id: str, request: Request):
                 target_path = Path(fp)
             filename = downloads[task_id].get("filename")
 
-    if not target_path:
-        # Fallback search in DOWNLOAD_DIR
-        if filename:
-            cand = DOWNLOAD_DIR / filename
-            if cand.exists():
-                target_path = cand
-            else:
-                stem_sub = re.sub(r"[^\w\s-]", "", Path(filename).stem[:25]).strip().lower()
-                for item in DOWNLOAD_DIR.iterdir():
-                    if item.is_file() and not item.name.endswith(".part") and not item.name.endswith(".ytdl"):
-                        if stem_sub and stem_sub in item.name.lower():
-                            target_path = item
-                            break
+    if not target_path and filename:
+        cand = DOWNLOAD_DIR / filename
+        if cand.exists():
+            target_path = cand
 
     if not target_path or not target_path.exists() or not _is_safe_file_path(target_path):
         raise HTTPException(status_code=404, detail="File not found or has expired from server disk")
 
     ext = target_path.suffix.lower()
     media_map = {
-        ".mp4": "video/mp4",
-        ".webm": "video/webm",
-        ".mkv": "video/x-matroska",
-        ".mp3": "audio/mpeg",
-        ".m4a": "audio/mp4",
-        ".wav": "audio/wav",
-        ".jpg": "image/jpeg",
-        ".jpeg": "image/jpeg",
-        ".png": "image/png",
-        ".gif": "image/gif",
-        ".zip": "application/zip",
-        ".txt": "text/plain",
+        ".mp4": "video/mp4", ".webm": "video/webm", ".mkv": "video/x-matroska",
+        ".mp3": "audio/mpeg", ".m4a": "audio/mp4", ".wav": "audio/wav",
+        ".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
+        ".webp": "image/webp", ".gif": "image/gif", ".zip": "application/zip", ".txt": "text/plain",
     }
     media_type = media_map.get(ext, "application/octet-stream")
     dl_name = filename or target_path.name
 
-    return FileResponse(
-        path=str(target_path.resolve()),
-        filename=dl_name,
-        media_type=media_type,
-        method=request.method,
-        headers={
-            "Cache-Control": "public, max-age=3600",
-            "Accept-Ranges": "bytes",
-        }
+    return _serve_file_with_range(
+        target_path,
+        dl_name,
+        media_type,
+        request,
+        extra_headers={"Cache-Control": "private, max-age=600"},
     )
 
 
@@ -3266,26 +3686,16 @@ def open_file(req: FileActionRequest, request: Request):
         return {"ok": True, "is_remote": True, "download_url": f"/file/{req.task_id}" if req.task_id else None}
 
     target_path: Optional[Path] = None
-    
-    # 1. Try task_id lookup
-    if req.task_id and req.task_id in downloads:
-        fp = downloads[req.task_id].get("file_path")
+    if req.task_id:
+        with _lock:
+            fp = downloads.get(req.task_id, {}).get("file_path")
         if fp and Path(fp).exists():
             target_path = Path(fp)
 
-    # 2. Try exact filename in DOWNLOAD_DIR
     if not target_path and req.filename:
-        cand = DOWNLOAD_DIR / req.filename
+        cand = DOWNLOAD_DIR / _clean_filename(req.filename)
         if cand.exists():
             target_path = cand
-        else:
-            # 3. Fuzzy search by stem
-            stem_sub = re.sub(r"[^\w\s-]", "", Path(req.filename).stem[:25]).strip().lower()
-            for item in DOWNLOAD_DIR.iterdir():
-                if item.is_file() and not item.name.endswith(".part") and not item.name.endswith(".ytdl"):
-                    if stem_sub and stem_sub in item.name.lower():
-                        target_path = item
-                        break
 
     if not target_path or not target_path.exists() or not _is_safe_file_path(target_path):
         raise HTTPException(status_code=404, detail="File could not be found on disk")
@@ -3304,24 +3714,17 @@ def open_folder(request: Request, req: Optional[FileActionRequest] = None):
 
     target_path: Optional[Path] = None
     if req:
-        if req.task_id and req.task_id in downloads:
-            fp = downloads[req.task_id].get("file_path")
+        if req.task_id:
+            with _lock:
+                fp = downloads.get(req.task_id, {}).get("file_path")
             if fp and Path(fp).exists():
                 target_path = Path(fp)
         if not target_path and req.filename:
-            cand = DOWNLOAD_DIR / req.filename
+            cand = DOWNLOAD_DIR / _clean_filename(req.filename)
             if cand.exists():
                 target_path = cand
-            else:
-                stem_sub = re.sub(r"[^\w\s-]", "", Path(req.filename).stem[:25]).strip().lower()
-                for item in DOWNLOAD_DIR.iterdir():
-                    if item.is_file() and not item.name.endswith(".part") and not item.name.endswith(".ytdl"):
-                        if stem_sub and stem_sub in item.name.lower():
-                            target_path = item
-                            break
 
     if target_path and target_path.exists() and _is_safe_file_path(target_path):
-        # Open Windows Explorer and highlight the exact downloaded file safely without shell=True
         subprocess.Popen(["explorer", f"/select,{str(target_path.resolve())}"])
     else:
         os.startfile(str(DOWNLOAD_DIR.resolve()))

@@ -6,11 +6,21 @@ main.py
 __pycache__/
 .venv/
 venv/
+.git/
 
 # Build & Container configs
 Dockerfile
 docker-compose.yml
 .dockerignore
+render.yaml
+packages.txt
+
+# Binary & APK bloat (Vercel only serves edge HTML + rewrites)
+*.apk
+assets/*.apk
+bin/
+*.bat
+*.vbs
 
 # Runtime data & logs
 *.log
