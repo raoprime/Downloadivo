@@ -338,7 +338,7 @@ class DownloadService : Service() {
             .replace(Regex("""[\u0000-\u001F\u007F]"""), "")
             .take(200)
             .ifBlank { "Media Download" }
-        val isAudio = format.lowercase() == "mp3" || format.lowercase() == "m4a"
+        val isAudio = format.lowercase() in setOf("mp3", "m4a", "wav", "audio", "320k", "256k", "192k", "128k")
 
         val item = QueuedDownload(
             id = taskId,
@@ -395,7 +395,7 @@ class DownloadService : Service() {
                 duration = q.duration,
                 totalBytes = q.expectedBytes,
                 status = DownloadStatus.QUEUED,
-                isAudio = q.format.lowercase() == "mp3" || q.format.lowercase() == "m4a",
+                isAudio = q.format.lowercase() in setOf("mp3", "m4a", "wav", "audio", "320k", "256k", "192k", "128k"),
                 startTime = q.startTime,
                 endTime = q.endTime
             )
@@ -411,8 +411,12 @@ class DownloadService : Service() {
         wakeLock?.acquire(15 * 60 * 1000L /* 15 minutes */)
 
         val displayTitle = item.title
-        val isAudio = item.format.lowercase() == "mp3" || item.format.lowercase() == "m4a"
-        val extension = if (isAudio) (if (item.format.lowercase() == "m4a") "m4a" else "mp3") else "mp4"
+        val isAudio = item.format.lowercase() in setOf("mp3", "m4a", "wav", "audio", "320k", "256k", "192k", "128k")
+        val extension = when (item.format.lowercase()) {
+            "m4a" -> "m4a"
+            "wav" -> "wav"
+            else -> if (isAudio) "mp3" else "mp4"
+        }
         val clipSuffix = if (!item.startTime.isNullOrBlank() && !item.endTime.isNullOrBlank()) {
             "_Clip_${item.startTime.replace(':', '.')}_to_${item.endTime.replace(':', '.')}"
         } else {
@@ -517,7 +521,11 @@ class DownloadService : Service() {
                     val resolver = applicationContext.contentResolver
                     val contentValues = ContentValues().apply {
                         put(MediaStore.MediaColumns.DISPLAY_NAME, fileName)
-                        put(MediaStore.MediaColumns.MIME_TYPE, if (isAudio) "audio/mpeg" else "video/mp4")
+                        put(MediaStore.MediaColumns.MIME_TYPE, when (item.format.lowercase()) {
+                            "m4a" -> "audio/mp4"
+                            "wav" -> "audio/wav"
+                            else -> if (isAudio) "audio/mpeg" else "video/mp4"
+                        })
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                             put(MediaStore.MediaColumns.IS_PENDING, 1)
                             put(
