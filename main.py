@@ -517,7 +517,7 @@ def _cleanup_old_files_daemon():
                 try:
                     req = urllib.request.Request(
                         "https://downloadivo.onrender.com/health",
-                        headers={"User-Agent": "Downloadivo-KeepAlive/6.0.7"}
+                        headers={"User-Agent": "Downloadivo-KeepAlive/6.0.8"}
                     )
                     with urllib.request.urlopen(req, timeout=10):
                         pass
@@ -571,7 +571,7 @@ def _cleanup_old_files_daemon():
 _cleaner_thread = threading.Thread(target=_cleanup_old_files_daemon, daemon=True, name="storage_cleaner")
 _cleaner_thread.start()
 
-app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.7")
+app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.8")
 
 app.add_middleware(
     CORSMiddleware,
@@ -1965,7 +1965,8 @@ def _base_ydl_opts(outtmpl: str, hooks: list, allow_aria2c: bool = True) -> dict
         aria_args = [
             "-x", "16",
             "-s", "16",
-            "-k", "1M",
+            "-k", "256K",
+            "--min-split-size=256K",
             "--file-allocation=none",
             "--retry-wait=2",
             "--max-tries=5",
@@ -2053,8 +2054,14 @@ def _make_format_opts(fmt: str, embed_thumb: bool = False) -> dict:
     }
     if fmt_l in height_map:
         h = height_map[fmt_l]
-        return {"format": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"}
-    return {"format": "bestvideo+bestaudio/best"}
+        return {
+            "format": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
+            "postprocessor_args": {"ffmpeg": ["-movflags", "+faststart"]},
+        }
+    return {
+        "format": "bestvideo+bestaudio/best",
+        "postprocessor_args": {"ffmpeg": ["-movflags", "+faststart"]},
+    }
 
 
 def _move_isolated_output(task_dir: Path, preferred_path: Path) -> Path:
@@ -2485,7 +2492,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Downloadivo",
-        "version": "6.0.7",
+        "version": "6.0.8",
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -2557,17 +2564,17 @@ def test_no_resume_file(request: Request):
 @app.api_route("/api/version", methods=["GET", "HEAD"])
 def get_app_version():
     tunnel_url = _get_public_tunnel_url()
-    apk_url = f"{tunnel_url}/Downloadivo_v6.0.7.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.7.apk"
+    apk_url = f"{tunnel_url}/Downloadivo_v6.0.8.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.8.apk"
     return {
-        "version_code": 607,
-        "version_name": "6.0.7",
+        "version_code": 608,
+        "version_name": "6.0.8",
         "min_version_code": 10,
         "apk_url": apk_url,
         "changelog": (
-            "- Eliminated 0% download stall with instant first-byte progress & unbuffered piping\n"
-            "- Smooth continuous percentage reporting (no jumping or 'transferred' confusion)\n"
-            "- Clear 'Connecting & preparing stream' and 'Saving to Gallery/Music' states\n"
-            "- Restored classic minimalist Bottom Bar, Home Screen & Library stats layout"
+            "- 16x Multi-Connection Turbo Download Pipeline (fixes slow speeds & mid-stream stalls)\n"
+            "- Fixed Library thumbnails for downloaded videos using local VideoFrameDecoder\n"
+            "- Non-fragmented +faststart MP4 muxing for instant Android Gallery thumbnails\n"
+            "- Smooth 2-stage real byte progress from server fetch to device storage"
         ),
         "force_update": False,
         "release_date": "2026-11-30",
@@ -2659,6 +2666,8 @@ def _serve_file_with_range(
     return StreamingResponse(iter_file_slice(), status_code=status_code, media_type=media_type, headers=headers)
 
 
+@app.api_route("/Downloadivo_v6.0.8.apk", methods=["GET", "HEAD"])
+@app.api_route("/downloadivo-v6.0.8.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.7.apk", methods=["GET", "HEAD"])
 @app.api_route("/downloadivo-v6.0.7.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.6.apk", methods=["GET", "HEAD"])
@@ -2689,6 +2698,8 @@ def _serve_file_with_range(
 @app.api_route("/downloadivo-v5.0.0.apk", methods=["GET", "HEAD"])
 def download_app_apk(request: Request):
     apk_paths = [
+        Path(__file__).parent / "Downloadivo_v6.0.8.apk",
+        ASSETS_DIR / "Downloadivo_v6.0.8.apk",
         Path(__file__).parent / "Downloadivo_v6.0.7.apk",
         ASSETS_DIR / "Downloadivo_v6.0.7.apk",
         Path(__file__).parent / "Downloadivo_v6.0.6.apk",
@@ -2705,7 +2716,7 @@ def download_app_apk(request: Request):
         if p.exists() and p.stat().st_size > 1_000_000:
             return _serve_file_with_range(
                 p,
-                "Downloadivo_v6.0.7.apk",
+                "Downloadivo_v6.0.8.apk",
                 "application/vnd.android.package-archive",
                 request,
                 extra_headers={
