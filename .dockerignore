@@ -15,7 +15,7 @@ downloads/*
 *.bat
 *.vbs
 *.apk
-!Downloadivo_v6.0.6.apk
+!Downloadivo_v6.0.7.apk
 assets/*.apk
 bin/
 node_modules/

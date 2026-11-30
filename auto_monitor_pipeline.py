@@ -168,7 +168,7 @@ def single_monitoring_cycle() -> dict:
     
     # 2. Exterior: Public Cloudflare Tunnel Health
     tunnel_ok, tunnel_code, _ = check_url(f"{PUBLIC_TUNNEL}/health", timeout=10)
-    tunnel_apk_ok, _, _ = check_url(f"{PUBLIC_TUNNEL}/Downloadivo_v6.0.6.apk", timeout=10)
+    tunnel_apk_ok, _, _ = check_url(f"{PUBLIC_TUNNEL}/Downloadivo_v6.0.7.apk", timeout=10)
 
     # 3. Concurrent Multi-Stream Speed Benchmark
     benchmark = run_concurrent_benchmark(num_concurrent=3)

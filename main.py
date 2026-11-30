@@ -517,7 +517,7 @@ def _cleanup_old_files_daemon():
                 try:
                     req = urllib.request.Request(
                         "https://downloadivo.onrender.com/health",
-                        headers={"User-Agent": "Downloadivo-KeepAlive/6.0.6"}
+                        headers={"User-Agent": "Downloadivo-KeepAlive/6.0.7"}
                     )
                     with urllib.request.urlopen(req, timeout=10):
                         pass
@@ -571,7 +571,7 @@ def _cleanup_old_files_daemon():
 _cleaner_thread = threading.Thread(target=_cleanup_old_files_daemon, daemon=True, name="storage_cleaner")
 _cleaner_thread.start()
 
-app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.6")
+app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.7")
 
 app.add_middleware(
     CORSMiddleware,
@@ -2485,7 +2485,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Downloadivo",
-        "version": "6.0.6",
+        "version": "6.0.7",
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -2557,17 +2557,17 @@ def test_no_resume_file(request: Request):
 @app.api_route("/api/version", methods=["GET", "HEAD"])
 def get_app_version():
     tunnel_url = _get_public_tunnel_url()
-    apk_url = f"{tunnel_url}/Downloadivo_v6.0.6.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.6.apk"
+    apk_url = f"{tunnel_url}/Downloadivo_v6.0.7.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.7.apk"
     return {
-        "version_code": 606,
-        "version_name": "6.0.6",
+        "version_code": 607,
+        "version_name": "6.0.7",
         "min_version_code": 10,
         "apk_url": apk_url,
         "changelog": (
-            "- Restored original minimalist Bottom Bar, Home Screen & Library stats line\n"
-            "- Kept smooth animated stream-analyzing shimmer preview card\n"
-            "- Cache-busted residential tunnel auto-failover to eliminate YouTube bot checks\n"
-            "- Automatic post-update What's New dialog showing every release change"
+            "- Eliminated 0% download stall with instant first-byte progress & unbuffered piping\n"
+            "- Smooth continuous percentage reporting (no jumping or 'transferred' confusion)\n"
+            "- Clear 'Connecting & preparing stream' and 'Saving to Gallery/Music' states\n"
+            "- Restored classic minimalist Bottom Bar, Home Screen & Library stats layout"
         ),
         "force_update": False,
         "release_date": "2026-11-30",
@@ -2659,6 +2659,8 @@ def _serve_file_with_range(
     return StreamingResponse(iter_file_slice(), status_code=status_code, media_type=media_type, headers=headers)
 
 
+@app.api_route("/Downloadivo_v6.0.7.apk", methods=["GET", "HEAD"])
+@app.api_route("/downloadivo-v6.0.7.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.6.apk", methods=["GET", "HEAD"])
 @app.api_route("/downloadivo-v6.0.6.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.5.apk", methods=["GET", "HEAD"])
@@ -2687,6 +2689,8 @@ def _serve_file_with_range(
 @app.api_route("/downloadivo-v5.0.0.apk", methods=["GET", "HEAD"])
 def download_app_apk(request: Request):
     apk_paths = [
+        Path(__file__).parent / "Downloadivo_v6.0.7.apk",
+        ASSETS_DIR / "Downloadivo_v6.0.7.apk",
         Path(__file__).parent / "Downloadivo_v6.0.6.apk",
         ASSETS_DIR / "Downloadivo_v6.0.6.apk",
         Path(__file__).parent / "Downloadivo_v6.0.5.apk",
@@ -2701,7 +2705,7 @@ def download_app_apk(request: Request):
         if p.exists() and p.stat().st_size > 1_000_000:
             return _serve_file_with_range(
                 p,
-                "Downloadivo_v6.0.6.apk",
+                "Downloadivo_v6.0.7.apk",
                 "application/vnd.android.package-archive",
                 request,
                 extra_headers={
@@ -3537,10 +3541,11 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
             media_type = "video/mp4"
 
         def iter_trimmed_pipe():
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            fd = proc.stdout.fileno()
             try:
                 while True:
-                    data = proc.stdout.read(64 * 1024)
+                    data = os.read(fd, 16384)
                     if not data:
                         break
                     yield data
@@ -3589,7 +3594,8 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
             author = (sp_meta["artist"] if sp_meta else None) or info.get("artist") or info.get("uploader") or info.get("creator") or "Downloadivo Studio"
             cmd = [
                 _FFMPEG_PATH, "-y", "-loglevel", "error", "-rw_timeout", "15000000",
-                "-probesize", "262144", "-analyzeduration", "2000000",
+                "-probesize", "131072", "-analyzeduration", "400000",
+                "-fflags", "+nobuffer", "-flush_packets", "1",
                 "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
                 "-headers", _format_ffmpeg_headers(chosen_a_fmt.get("http_headers")),
                 "-i", direct_url, "-vn",
@@ -3602,10 +3608,11 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
                 cmd += ["-c:a", "libmp3lame", "-b:a", f"{bitrate_kbps}k", "-metadata", f"title={title}", "-metadata", f"artist={author}", "-id3v2_version", "3", "-write_id3v1", "1", "-f", "mp3", "pipe:1"]
 
             def iter_audio_pipe():
-                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=512 * 1024)
+                proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+                fd = proc.stdout.fileno()
                 try:
                     while True:
-                        data = proc.stdout.read(64 * 1024)
+                        data = os.read(fd, 16384)
                         if not data:
                             break
                         yield data
@@ -3779,9 +3786,9 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
         def iter_ffmpeg_pipe():
             cmd = [
                 _FFMPEG_PATH, "-y", "-loglevel", "error", "-rw_timeout", "15000000",
-                "-probesize", "524288", "-analyzeduration", "1000000",
+                "-probesize", "131072", "-analyzeduration", "400000",
                 "-fflags", "+nobuffer+genpts+discardcorrupt", "-avoid_negative_ts", "make_zero",
-                "-max_interleave_delta", "100000",
+                "-flush_packets", "1", "-max_interleave_delta", "100000",
                 "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
                 "-headers", _format_ffmpeg_headers(chosen_v_fmt.get("http_headers")),
             ] + v_input_args + [
@@ -3797,10 +3804,11 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
                 "-movflags", "frag_keyframe+empty_moov+default_base_moof+omit_tfhd_offset",
                 "-f", "mp4", "pipe:1",
             ]
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=512 * 1024)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+            fd = proc.stdout.fileno()
             try:
                 while True:
-                    data = proc.stdout.read(64 * 1024)
+                    data = os.read(fd, 16384)
                     if not data:
                         break
                     yield data
