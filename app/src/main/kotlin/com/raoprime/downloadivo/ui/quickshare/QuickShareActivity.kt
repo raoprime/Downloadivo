@@ -64,8 +64,17 @@ class QuickShareActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Ensure DownloadRepository is grounded
+        // Ensure DownloadRepository & endpoint preferences are grounded
         DownloadRepository.init(applicationContext)
+        val prefs = getSharedPreferences("downloadivo_prefs", Context.MODE_PRIVATE)
+        val savedCustomUrl = prefs.getString("custom_backend_url", "")?.trim()?.trimEnd('/') ?: ""
+        if (savedCustomUrl.startsWith("http://") || savedCustomUrl.startsWith("https://")) {
+            DownloadEngine.activeBaseUrl = savedCustomUrl
+            DownloadEngine.directStreamBaseUrl = savedCustomUrl
+            DownloadEngine.isCustomBaseUrl = !DownloadEngine.isManagedEndpoint(savedCustomUrl)
+        } else {
+            DownloadEngine.isCustomBaseUrl = false
+        }
 
         val rawText = intent?.getStringExtra(Intent.EXTRA_TEXT) ?: intent?.dataString ?: ""
         val sharedUrl = extractUrl(rawText)

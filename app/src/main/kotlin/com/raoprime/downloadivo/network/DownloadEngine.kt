@@ -49,6 +49,14 @@ object DownloadEngine {
     @Volatile
     private var lastTunnelSyncAtMs: Long = 0L
 
+    fun isManagedEndpoint(url: String): Boolean {
+        val low = url.trim().lowercase()
+        return low.isBlank() ||
+            low.contains("downloadivo.onrender.com") ||
+            low.contains("downloadivo.vercel.app") ||
+            low.contains(".trycloudflare.com")
+    }
+
     fun getActiveModeLabel(): String {
         return when {
             isCustomBaseUrl -> "Custom Server (${activeBaseUrl.removePrefix("https://").removePrefix("http://")})"
@@ -151,35 +159,35 @@ object DownloadEngine {
             return@withContext activeBaseUrl
         }
         lastTunnelSyncAtMs = now
-        try {
-            val req = Request.Builder()
-                .url("https://raw.githubusercontent.com/raoprime/Downloadivo/main/tunnel_url.txt")
-                .header("Cache-Control", "no-cache")
-                .get()
-                .build()
-            val resp = apiClient.newCall(req).execute()
-            if (resp.isSuccessful) {
-                val url = resp.body?.string()?.trim()?.trimEnd('/')
-                resp.close()
+        val endpoints = listOf(
+            "https://raw.githubusercontent.com/raoprime/Downloadivo/main/tunnel_url.txt?cb=$now" to null,
+            "https://api.github.com/repos/raoprime/Downloadivo/contents/tunnel_url.txt" to "application/vnd.github.raw"
+        )
+        for ((metaUrl, acceptHeader) in endpoints) {
+            try {
+                val reqBuilder = Request.Builder()
+                    .url(metaUrl)
+                    .header("Cache-Control", "no-cache")
+                    .header("User-Agent", "Downloadivo-Android/${BuildConfig.VERSION_NAME}")
+                if (acceptHeader != null) reqBuilder.header("Accept", acceptHeader)
+                val url = apiClient.newCall(reqBuilder.get().build()).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string()?.trim()?.trimEnd('/') else null
+                }
                 if (!url.isNullOrBlank() && url.startsWith("https://")) {
                     try {
                         val healthReq = Request.Builder().url("$url/health").get().build()
-                        val healthResp = apiClient.newCall(healthReq).execute()
-                        val ok = healthResp.isSuccessful
-                        healthResp.close()
+                        val ok = apiClient.newCall(healthReq).execute().use { it.isSuccessful }
                         if (ok) {
                             activeBaseUrl = url
                             directStreamBaseUrl = url
                             return@withContext url
                         }
                     } catch (_: Exception) {
-                        // Stale tunnel rejected; fall back cleanly to cloud if tunnel died
+                        // Try next source or keep fallback
                     }
                 }
-            } else {
-                resp.close()
-            }
-        } catch (_: Exception) {}
+            } catch (_: Exception) {}
+        }
         null
     }
 
@@ -616,7 +624,7 @@ object DownloadEngine {
         val bases = (listOfNotNull(
             directStreamBaseUrl.takeIf { it.isNotBlank() },
             activeBaseUrl
-        ) + getCandidateBaseUrls()).filter { it.startsWith("http") }.distinct()
+        ) + getCandidateBaseUrls()).filter { it.startsWith("http") }.distinct().toMutableList()
 
         val cleanUrl = normalizeMediaUrl(targetUrl)
         val parsedUri = try { android.net.Uri.parse(cleanUrl) } catch (_: Exception) { null }
@@ -695,8 +703,26 @@ object DownloadEngine {
 
                 if (!response.isSuccessful && response.code != 206) {
                     val code = response.code
+                    val errText = try {
+                        val raw = response.body?.string().orEmpty()
+                        if (raw.isNotBlank()) {
+                            val ej = JSONObject(raw)
+                            ej.optString("detail").ifBlank { ej.optString("error") }
+                        } else ""
+                    } catch (_: Exception) { "" }
                     response.close()
-                    throw IOException("Server returned HTTP error code: $code")
+                    if (!isDirectEndpoint && !isCustomBaseUrl &&
+                        (errText.contains("bot verification", ignoreCase = true) || code == 400)
+                    ) {
+                        val refreshed = syncLatestTunnelUrl(force = true)
+                        if (!refreshed.isNullOrBlank()) {
+                            bases.remove(refreshed)
+                            bases.add(0, refreshed)
+                            attempt = 0 // Force immediate retry against live residential tunnel
+                            throw IOException(errText.ifBlank { "Switching to live residential tunnel" })
+                        }
+                    }
+                    throw IOException(errText.ifBlank { "Server returned HTTP error code: $code" })
                 }
 
                 val body = response.body ?: throw IOException("No response body received")

@@ -53,7 +53,6 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -180,7 +179,7 @@ fun DownloadivoScreen(
         if (savedCustomUrl.startsWith("http://") || savedCustomUrl.startsWith("https://")) {
             DownloadEngine.activeBaseUrl = savedCustomUrl
             DownloadEngine.directStreamBaseUrl = savedCustomUrl
-            DownloadEngine.isCustomBaseUrl = (savedCustomUrl != DownloadEngine.DEFAULT_CLOUD_URL.trimEnd('/'))
+            DownloadEngine.isCustomBaseUrl = !DownloadEngine.isManagedEndpoint(savedCustomUrl)
         }
         DownloadEngine.isCloudTurboEnabled = prefs.getBoolean("cloud_turbo_enabled", true)
         launch {
@@ -191,11 +190,10 @@ fun DownloadivoScreen(
         if (lastSeenVersion < BuildConfig.VERSION_CODE) {
             val savedNotes = prefs.getString("pending_update_changelog_${BuildConfig.VERSION_CODE}", "")?.trim().orEmpty()
             whatsNewNotes = savedNotes.ifBlank {
-                "- Sleek Obsidian Glass Bottom Bar with animated active indicators & labels\n" +
-                    "- Upgraded Home Studio with capability badge, focus-glow box & platform chips\n" +
-                    "- Cinematic 16:9 shimmer skeleton loader & thumbnail vignette depth\n" +
-                    "- Smart Residential Tunnel auto-failover for YouTube downloads\n" +
-                    "- Automatic post-update What's New changelog screen"
+                "- Restored original minimalist Bottom Bar, Home Screen & Library summary\n" +
+                    "- Kept smooth animated stream-analyzing shimmer preview card\n" +
+                    "- Cache-busted residential tunnel auto-failover for YouTube downloads\n" +
+                    "- Automatic post-update What's New dialog showing every release change"
             }
             showWhatsNewDialog = true
         }
@@ -637,46 +635,27 @@ fun DownloadivoScreen(
         bottomBar = {
             if (activePlaybackUri == null || isPlayerMinimized) {
                 Surface(
-                    color = Color(0xF208080B),
+                    color = CanvasDark,
                     tonalElevation = 0.dp,
-                    border = androidx.compose.foundation.BorderStroke(0.5.dp, Color(0xFF23232A)),
+                    border = androidx.compose.foundation.BorderStroke(0.5.dp, Color(0xFF222222)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .navigationBarsPadding()
-                            .height(62.dp)
-                            .padding(horizontal = 8.dp),
+                            .height(50.dp),
                         horizontalArrangement = Arrangement.SpaceAround,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         AppTab.values().forEach { tab ->
                             val isSelected = currentTab == tab
-                            val itemColor by animateColorAsState(
-                                targetValue = if (isSelected) TextCrisp else Color(0xFF7D7D87),
-                                animationSpec = tween(180),
-                                label = "nav_color_${tab.name}"
-                            )
-                            val iconScale by animateFloatAsState(
-                                targetValue = if (isSelected) 1.08f else 1f,
-                                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-                                label = "nav_scale_${tab.name}"
-                            )
-                            val shortLabel = when (tab) {
-                                AppTab.HOME -> "Home"
-                                AppTab.QUEUE -> "Queue"
-                                AppTab.LIBRARY -> "Library"
-                                AppTab.SETTINGS -> "Settings"
-                            }
+                            val iconColor = if (isSelected) TextCrisp else Color(0xFF8E8E8E)
 
                             Box(
                                 modifier = Modifier
                                     .weight(1f)
                                     .fillMaxHeight()
-                                    .padding(vertical = 5.dp, horizontal = 4.dp)
-                                    .clip(RoundedCornerShape(14.dp))
-                                    .background(if (isSelected) Color(0x16FFFFFF) else Color.Transparent)
                                     .clickable(
                                         interactionSource = remember { androidx.compose.foundation.interaction.MutableInteractionSource() },
                                         indication = null
@@ -688,65 +667,44 @@ fun DownloadivoScreen(
                                     },
                                 contentAlignment = Alignment.Center
                             ) {
-                                Column(
-                                    horizontalAlignment = Alignment.CenterHorizontally,
-                                    verticalArrangement = Arrangement.Center
-                                ) {
-                                    Box(contentAlignment = Alignment.TopEnd) {
-                                        Icon(
-                                            imageVector = when (tab) {
-                                                AppTab.HOME -> Icons.Default.Download
-                                                AppTab.QUEUE -> Icons.Default.FormatListBulleted
-                                                AppTab.LIBRARY -> Icons.Default.VideoLibrary
-                                                AppTab.SETTINGS -> Icons.Default.Tune
-                                            },
-                                            contentDescription = tab.name,
-                                            tint = itemColor,
-                                            modifier = Modifier
-                                                .size(21.dp)
-                                                .graphicsLayer {
-                                                    scaleX = iconScale
-                                                    scaleY = iconScale
-                                                }
-                                        )
-                                        if (tab == AppTab.QUEUE) {
-                                            val activeCount = activeTaskCount
-                                            if (activeCount > 0) {
-                                                Box(
-                                                    modifier = Modifier
-                                                        .offset(x = 10.dp, y = (-5).dp)
-                                                        .defaultMinSize(minWidth = 17.dp, minHeight = 17.dp)
-                                                        .clip(CircleShape)
-                                                        .background(TextCrisp)
-                                                        .padding(horizontal = 4.dp, vertical = 1.dp),
-                                                    contentAlignment = Alignment.Center
-                                                ) {
-                                                    Text(
-                                                        text = if (activeCount > 99) "99+" else "$activeCount",
-                                                        color = CanvasDark,
-                                                        style = TextStyle(
-                                                            fontSize = 9.sp,
-                                                            fontWeight = FontWeight.Black,
-                                                            platformStyle = PlatformTextStyle(includeFontPadding = false),
-                                                            lineHeight = 10.sp
-                                                        ),
-                                                        textAlign = TextAlign.Center
-                                                    )
-                                                }
+                                Box(contentAlignment = Alignment.TopEnd) {
+                                    Icon(
+                                        imageVector = when (tab) {
+                                            AppTab.HOME -> Icons.Default.Download
+                                            AppTab.QUEUE -> Icons.Default.FormatListBulleted
+                                            AppTab.LIBRARY -> Icons.Default.VideoLibrary
+                                            AppTab.SETTINGS -> Icons.Default.Tune
+                                        },
+                                        contentDescription = tab.name,
+                                        tint = iconColor,
+                                        modifier = Modifier.size(24.dp)
+                                    )
+                                    if (tab == AppTab.QUEUE) {
+                                        val activeCount = activeTaskCount
+                                        if (activeCount > 0) {
+                                            Box(
+                                                modifier = Modifier
+                                                    .offset(x = 10.dp, y = (-6).dp)
+                                                    .defaultMinSize(minWidth = 18.dp, minHeight = 18.dp)
+                                                    .clip(CircleShape)
+                                                    .background(TextCrisp)
+                                                    .padding(horizontal = 4.dp, vertical = 1.dp),
+                                                contentAlignment = Alignment.Center
+                                            ) {
+                                                Text(
+                                                    text = if (activeCount > 99) "99+" else "$activeCount",
+                                                    color = CanvasDark,
+                                                    style = TextStyle(
+                                                        fontSize = 9.5.sp,
+                                                        fontWeight = FontWeight.Black,
+                                                        platformStyle = PlatformTextStyle(includeFontPadding = false),
+                                                        lineHeight = 11.sp
+                                                    ),
+                                                    textAlign = TextAlign.Center
+                                                )
                                             }
                                         }
                                     }
-                                    Spacer(modifier = Modifier.height(3.dp))
-                                    Text(
-                                        text = shortLabel,
-                                        style = TextStyle(
-                                            fontSize = 10.5.sp,
-                                            fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
-                                            platformStyle = PlatformTextStyle(includeFontPadding = false)
-                                        ),
-                                        color = itemColor,
-                                        maxLines = 1
-                                    )
                                 }
                             }
                         }
@@ -1736,15 +1694,6 @@ private fun HomeDownloaderTab(
     if (resolvedInfo == null && !isResolving) {
         val restingScrollState = rememberScrollState()
         val detectedBatchUrls = remember(inputUrl) { DownloadEngine.extractAllUrls(inputUrl) }
-        var isRestingInputFocused by remember { mutableStateOf(false) }
-        val inputBorderColor by animateColorAsState(
-            targetValue = when {
-                isRestingInputFocused || inputUrl.isNotBlank() -> Color(0x66FFFFFF)
-                else -> Color(0xFF282830)
-            },
-            animationSpec = tween(220),
-            label = "resting_input_border"
-        )
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
@@ -1767,7 +1716,7 @@ private fun HomeDownloaderTab(
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
                 // ═══════════════════════════════════════════════════════════════
-                // 1. BRAND EMBLEM & STUDIO BADGE UNIFIED CONTROL GROUP
+                // 1. BRAND EMBLEM & INPUT FIELD UNIFIED CONTROL GROUP
                 // ═══════════════════════════════════════════════════════════════
                 Image(
                     painter = painterResource(id = R.drawable.app_logo_white),
@@ -1778,26 +1727,8 @@ private fun HomeDownloaderTab(
                     contentScale = ContentScale.Fit
                 )
 
-                Spacer(modifier = Modifier.height(10.dp))
-
-                Surface(
-                    shape = RoundedCornerShape(999.dp),
-                    color = Color(0x0DFFFFFF),
-                    border = androidx.compose.foundation.BorderStroke(0.8.dp, Color(0x22FFFFFF))
-                ) {
-                    Text(
-                        text = "4K · 8K · MP3 · BATCH · STUDIO ENGINE",
-                        style = Typography.labelSmall.copy(
-                            fontSize = 10.sp,
-                            fontWeight = FontWeight.SemiBold,
-                            letterSpacing = 1.1.sp
-                        ),
-                        color = TextSecondary,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 4.dp)
-                    )
-                }
-
-                Spacer(modifier = Modifier.height(22.dp))
+                // 24–32 dp visible space between artwork and field (zero transparent padding)
+                Spacer(modifier = Modifier.height(28.dp))
 
                 // Contextual Clipboard Pill (floats above input if detected)
                 if (!clipboardUrl.isNullOrBlank() && clipboardUrl != inputUrl) {
@@ -1867,13 +1798,12 @@ private fun HomeDownloaderTab(
                 // REFINED LINK FIELD & PASTE BUTTON (SINGLE CONTROL GROUP)
                 // ═══════════════════════════════════════════════════════════════
                 Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = Color(0xEB0E0E12),
-                    border = androidx.compose.foundation.BorderStroke(1.dp, inputBorderColor),
-                    shadowElevation = if (isRestingInputFocused || inputUrl.isNotBlank()) 12.dp else 0.dp,
+                    shape = RoundedCornerShape(16.dp),
+                    color = SurfaceDark,
+                    border = androidx.compose.foundation.BorderStroke(1.dp, CardBorderDark),
                     modifier = Modifier
                         .fillMaxWidth()
-                        .defaultMinSize(minHeight = 58.dp)
+                        .defaultMinSize(minHeight = 56.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -1885,8 +1815,7 @@ private fun HomeDownloaderTab(
                         if (detectedPlatform != null) {
                             Surface(
                                 shape = RoundedCornerShape(6.dp),
-                                color = Color(0x1CFFFFFF),
-                                border = androidx.compose.foundation.BorderStroke(0.7.dp, Color(0x38FFFFFF)),
+                                color = SurfaceHighlight,
                                 modifier = Modifier.padding(end = 8.dp)
                             ) {
                                 Text(
@@ -1894,7 +1823,7 @@ private fun HomeDownloaderTab(
                                     style = Typography.labelSmall.copy(fontSize = 11.sp),
                                     fontWeight = FontWeight.Bold,
                                     color = TextCrisp,
-                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.5.dp)
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.5.dp)
                                 )
                             }
                         } else {
@@ -1911,9 +1840,7 @@ private fun HomeDownloaderTab(
                         BasicTextField(
                             value = inputUrl,
                             onValueChange = onUrlChange,
-                            modifier = Modifier
-                                .weight(1f)
-                                .onFocusChanged { isRestingInputFocused = it.isFocused },
+                            modifier = Modifier.weight(1f),
                             textStyle = Typography.bodyLarge.copy(color = TextCrisp, fontSize = 15.sp),
                             singleLine = true,
                             cursorBrush = androidx.compose.ui.graphics.SolidColor(TextCrisp),
@@ -2231,44 +2158,6 @@ private fun HomeDownloaderTab(
                                 modifier = Modifier.size(28.dp)
                             ) {
                                 Icon(Icons.Default.Refresh, contentDescription = "Retry", tint = TextCrisp, modifier = Modifier.size(17.dp))
-                            }
-                        }
-                    }
-                }
-
-                // Supported Platforms Studio Chips when Home input is idle
-                AnimatedVisibility(visible = inputUrl.isBlank() && errorMessage == null) {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(top = 18.dp),
-                        horizontalAlignment = Alignment.CenterHorizontally
-                    ) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .horizontalScroll(rememberScrollState()),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally)
-                        ) {
-                            listOf(
-                                "YouTube", "Instagram", "TikTok", "X / Twitter",
-                                "Spotify", "Reddit", "Facebook", "Pinterest"
-                            ).forEach { platformName ->
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = Color(0x0CFFFFFF),
-                                    border = androidx.compose.foundation.BorderStroke(0.7.dp, Color(0x1EFFFFFF))
-                                ) {
-                                    Text(
-                                        text = platformName,
-                                        style = Typography.labelSmall.copy(
-                                            fontSize = 11.sp,
-                                            fontWeight = FontWeight.Medium
-                                        ),
-                                        color = TextSecondary,
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 5.dp)
-                                    )
-                                }
                             }
                         }
                     }
@@ -2629,18 +2518,6 @@ private fun HomeDownloaderTab(
                                 contentDescription = "Video Thumbnail",
                                 modifier = Modifier.fillMaxSize(),
                                 contentScale = ContentScale.Crop
-                            )
-                            // Bottom vignette scrim for effortless depth into card surface
-                            Box(
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .fillMaxHeight(0.45f)
-                                    .align(Alignment.BottomCenter)
-                                    .background(
-                                        Brush.verticalGradient(
-                                            colors = listOf(Color.Transparent, Color(0xCC0C0C0F))
-                                        )
-                                    )
                             )
                         } else {
                             Box(
@@ -3321,13 +3198,12 @@ private fun QueueTab(
                         .padding(vertical = 16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally
                 ) {
-                    // 1. List glyph inside circular halo charcoal surface
+                    // 1. List glyph inside circular charcoal surface
                     Box(
                         modifier = Modifier
-                            .size(72.dp)
+                            .size(64.dp)
                             .clip(CircleShape)
-                            .background(SurfaceElevated)
-                            .border(1.dp, BorderSubtle, CircleShape),
+                            .background(SurfaceElevated),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -4473,37 +4349,13 @@ private fun LibraryTab(
                 }
             }
 
-            // ── 2. STUDIO STATS PILL ROW UNDERNEATH ──
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(top = 6.dp, bottom = 12.dp)
-                    .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                listOf(
-                    "${completedHistory.size} Items",
-                    "$videoCount Videos",
-                    "$audioCount Audio",
-                    formatByteSize(totalBytes)
-                ).forEach { chipText ->
-                    Surface(
-                        shape = RoundedCornerShape(999.dp),
-                        color = SurfaceDark,
-                        border = androidx.compose.foundation.BorderStroke(0.8.dp, BorderHairline)
-                    ) {
-                        Text(
-                            text = chipText,
-                            style = Typography.labelSmall.copy(
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Medium
-                            ),
-                            color = TextSecondary,
-                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
-                        )
-                    }
-                }
-            }
+            // ── 2. QUIET SUMMARY UNDERNEATH ──
+            Text(
+                text = "${completedHistory.size} items · ${formatByteSize(totalBytes)}",
+                style = Typography.bodySmall.copy(fontSize = 12.5.sp),
+                color = TextSecondary,
+                modifier = Modifier.padding(bottom = 12.dp)
+            )
 
             // ── 3. SEARCH FIELD ("Search downloads") ──
             Surface(
@@ -5437,7 +5289,7 @@ private fun SettingsTab(
                                     HapticUtil.mediumClick(context)
                                     DownloadEngine.activeBaseUrl = clean
                                     DownloadEngine.directStreamBaseUrl = clean
-                                    DownloadEngine.isCustomBaseUrl = (clean != defaultUrl.trimEnd('/'))
+                                    DownloadEngine.isCustomBaseUrl = !DownloadEngine.isManagedEndpoint(clean)
                                     prefs.edit().putString("custom_backend_url", clean).apply()
                                     Toast.makeText(context, "Server address saved", Toast.LENGTH_SHORT).show()
                                 },
