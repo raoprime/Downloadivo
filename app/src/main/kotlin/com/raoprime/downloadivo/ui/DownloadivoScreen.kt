@@ -190,10 +190,10 @@ fun DownloadivoScreen(
         if (lastSeenVersion < BuildConfig.VERSION_CODE) {
             val savedNotes = prefs.getString("pending_update_changelog_${BuildConfig.VERSION_CODE}", "")?.trim().orEmpty()
             whatsNewNotes = savedNotes.ifBlank {
-                "- Smooth continuous download progress with zero 0% stream freeze\n" +
-                    "- Faster server audio/video pipe startup (2-4x faster first byte)\n" +
-                    "- Clear downloading/saving labels instead of ambiguous transfer state\n" +
-                    "- Classic minimalist Bottom Bar, Home Screen & Library stats layout"
+                "- 16x Multi-Connection Turbo Download Pipeline (fixes slow speeds & mid-stream stalls)\n" +
+                    "- Fixed Library thumbnails for downloaded videos using local VideoFrameDecoder\n" +
+                    "- Non-fragmented +faststart MP4 muxing for instant Android Gallery thumbnails\n" +
+                    "- Smooth 2-stage real byte progress from server fetch to device storage"
             }
             showWhatsNewDialog = true
         }
@@ -4554,13 +4554,22 @@ private fun LibraryTab(
                         filteredHistory.forEachIndexed { index, task ->
                             key(task.id) {
                                 var showItemMenu by remember { mutableStateOf(false) }
+                                var useRemoteFallback by remember(task.id) { mutableStateOf(false) }
 
-                                val imageModel = remember(task.thumbnail, task.filePath, task.isAudio) {
+                                val localMediaModel = remember(task.filePath, task.isAudio) {
+                                    val fp = task.filePath?.trim().orEmpty()
+                                    if (!task.isAudio && fp.isNotBlank()) {
+                                        if (fp.startsWith("content://") || fp.startsWith("file://")) Uri.parse(fp) else File(fp)
+                                    } else {
+                                        null
+                                    }
+                                }
+
+                                val imageModel = remember(localMediaModel, task.thumbnail, useRemoteFallback) {
                                     when {
-                                        !task.isAudio && !task.filePath.isNullOrBlank() -> File(task.filePath)
+                                        !useRemoteFallback && localMediaModel != null -> localMediaModel
                                         task.thumbnail.isNotBlank() -> task.thumbnail
-                                        !task.filePath.isNullOrBlank() -> File(task.filePath)
-                                        else -> null
+                                        else -> localMediaModel
                                     }
                                 }
 
@@ -4589,7 +4598,12 @@ private fun LibraryTab(
                                             model = imageModel,
                                             contentDescription = null,
                                             modifier = Modifier.fillMaxSize(),
-                                            contentScale = ContentScale.Crop
+                                            contentScale = ContentScale.Crop,
+                                            onError = {
+                                                if (!useRemoteFallback && task.thumbnail.isNotBlank()) {
+                                                    useRemoteFallback = true
+                                                }
+                                            }
                                         )
                                     } else {
                                         Box(

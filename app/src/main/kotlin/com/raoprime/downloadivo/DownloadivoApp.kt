@@ -4,8 +4,21 @@ import android.app.Application
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.os.Build
+import coil.ImageLoader
+import coil.ImageLoaderFactory
+import coil.decode.VideoFrameDecoder
 
-class DownloadivoApp : Application() {
+class DownloadivoApp : Application(), ImageLoaderFactory {
+
+    override fun newImageLoader(): ImageLoader {
+        return ImageLoader.Builder(this)
+            .components {
+                add(VideoFrameDecoder.Factory())
+            }
+            .respectCacheHeaders(false)
+            .crossfade(true)
+            .build()
+    }
 
     companion object {
         const val CHANNEL_ID = "downloadivo_channel"

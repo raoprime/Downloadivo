@@ -49,6 +49,8 @@ object DownloadEngine {
     @Volatile
     private var lastTunnelSyncAtMs: Long = 0L
 
+    private val activeServerTasks = java.util.concurrent.ConcurrentHashMap<String, Pair<String, String>>()
+
     fun isManagedEndpoint(url: String): Boolean {
         val low = url.trim().lowercase()
         return low.isBlank() ||
@@ -647,6 +649,138 @@ object DownloadEngine {
 
         val encodedUrl = URLEncoder.encode(cleanUrl, "UTF-8")
         val encodedFmt = URLEncoder.encode(format.trim(), "UTF-8")
+        val fmtLower = format.trim().lowercase()
+
+        var turboFileUrl: String? = null
+        var turboFailureMsg: String? = null
+        val isTurboEligible = !isDirectEndpoint && isCloudTurboEnabled &&
+            fmtLower !in setOf("thumbnail", "avatar", "banner", "dp")
+
+        if (isTurboEligible) {
+            val cachedTask = activeServerTasks[destinationFile.absolutePath]
+            if (cachedTask != null) {
+                try {
+                    val statusReq = Request.Builder().url("${cachedTask.first}/status/${cachedTask.second}").get().build()
+                    apiClient.newCall(statusReq).execute().use { sResp ->
+                        if (sResp.isSuccessful) {
+                            val sj = JSONObject(sResp.body?.string() ?: "{}")
+                            if (sj.optString("status") == "done") {
+                                turboFileUrl = "${cachedTask.first}/file/${cachedTask.second}"
+                            }
+                        }
+                    }
+                } catch (_: Exception) {}
+                if (turboFileUrl == null) {
+                    activeServerTasks.remove(destinationFile.absolutePath)
+                }
+            }
+
+            if (turboFileUrl == null) {
+                var bIdx = 0
+                var triedTurboTunnelRefresh = false
+                while (bIdx < bases.size && turboFileUrl == null) {
+                    val base = bases[bIdx++]
+                    try {
+                        val payload = JSONObject().apply {
+                            put("url", cleanUrl)
+                            put("format", format.trim())
+                            if (!startTime.isNullOrBlank()) put("start_time", startTime.trim())
+                            if (!endTime.isNullOrBlank()) put("end_time", endTime.trim())
+                        }.toString()
+                        val req = Request.Builder()
+                            .url("$base/download")
+                            .header("User-Agent", "Downloadivo-Android/${BuildConfig.VERSION_NAME}")
+                            .post(payload.toRequestBody("application/json; charset=utf-8".toMediaTypeOrNull()))
+                            .build()
+                        val taskId = apiClient.newCall(req).execute().use { resp ->
+                            val raw = resp.body?.string().orEmpty()
+                            if (resp.isSuccessful) {
+                                JSONObject(raw).optString("task_id").takeIf { it.isNotBlank() }
+                            } else {
+                                val detail = try { JSONObject(raw).optString("detail").ifBlank { JSONObject(raw).optString("error") } } catch (_: Exception) { "" }
+                                if (detail.isNotBlank()) turboFailureMsg = detail
+                                null
+                            }
+                        }
+                        if (taskId.isNullOrBlank()) continue
+
+                        activeServerTasks[destinationFile.absolutePath] = base to taskId
+                        var pollStartMs = System.currentTimeMillis()
+                        while (true) {
+                            if (isCancelled()) {
+                                try {
+                                    apiClient.newCall(
+                                        Request.Builder().url("$base/cancel/$taskId").post("".toRequestBody(null)).build()
+                                    ).execute().close()
+                                } catch (_: Exception) {}
+                                activeServerTasks.remove(destinationFile.absolutePath)
+                                return@withContext Result.failure(CancellationException("Download cancelled by user"))
+                            }
+                            if (isPaused()) {
+                                return@withContext Result.failure(IOException("Download paused by user"))
+                            }
+                            kotlinx.coroutines.delay(350)
+                            if (System.currentTimeMillis() - pollStartMs > 15 * 60_000L) {
+                                turboFailureMsg = "Server processing timed out"
+                                activeServerTasks.remove(destinationFile.absolutePath)
+                                break
+                            }
+                            val stJson = try {
+                                apiClient.newCall(Request.Builder().url("$base/status/$taskId").get().build()).execute().use { sr ->
+                                    if (sr.isSuccessful) JSONObject(sr.body?.string() ?: "{}") else null
+                                }
+                            } catch (_: Exception) { null } ?: continue
+
+                            when (val st = stJson.optString("status")) {
+                                "done" -> {
+                                    turboFileUrl = "$base/file/$taskId"
+                                    onProgress(55, "Ready", "", 0L, expectedTotalBytes)
+                                    break
+                                }
+                                "error" -> {
+                                    val errD = stJson.optString("error").ifBlank { "Server extraction failed" }
+                                    turboFailureMsg = errD
+                                    activeServerTasks.remove(destinationFile.absolutePath)
+                                    if (!triedTurboTunnelRefresh && !isCustomBaseUrl &&
+                                        errD.contains("bot verification", ignoreCase = true)
+                                    ) {
+                                        triedTurboTunnelRefresh = true
+                                        val refreshed = syncLatestTunnelUrl(force = true)
+                                        if (!refreshed.isNullOrBlank() && refreshed !in bases) {
+                                            bases.add(refreshed)
+                                        }
+                                    }
+                                    break
+                                }
+                                "cancelled" -> {
+                                    activeServerTasks.remove(destinationFile.absolutePath)
+                                    return@withContext Result.failure(CancellationException("Download cancelled"))
+                                }
+                                else -> {
+                                    val rawPct = stJson.optInt("progress", 0).coerceIn(0, 100)
+                                    val mappedPct = if (st == "processing") 55 else ((rawPct * 55) / 100).coerceIn(1, 54)
+                                    val spd = stJson.optString("speed", "").let { if (it == "Queued" || it.isBlank()) "Turbo Engine" else it }
+                                    val etaS = stJson.optString("eta", "")
+                                    val dlB = stJson.optLong("downloaded_bytes", 0L)
+                                    val totB = stJson.optLong("total_bytes", 0L)
+                                    val mappedTotal = if (totB > 0L) totB else expectedTotalBytes
+                                    val mappedCur = if (dlB > 0L && totB > 0L && dlB <= totB) ((dlB * 55L) / 100L) else 0L
+                                    onProgress(mappedPct, spd, etaS, mappedCur, mappedTotal)
+                                }
+                            }
+                        }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (e: Exception) {
+                        if (e.message?.contains("paused", ignoreCase = true) == true) throw e
+                    }
+                }
+            }
+        }
+
+        // If cloud/tunnel returned explicit non-transient media error (e.g. private video or bot block after tunnel retry),
+        // avoid hitting /stream uselessly on the exact same failing endpoint unless /stream wasn't attempted.
+        val usingTurboTransfer = (turboFileUrl != null)
 
         var lastError: Exception? = null
         val maxAttempts = 3
@@ -661,17 +795,19 @@ object DownloadEngine {
                 return@withContext Result.failure(IOException("Download paused by user"))
             }
 
-            val streamUrl = if (isDirectEndpoint) {
-                cleanUrl
-            } else {
-                val currentBase = bases[(attempt - 1) % bases.size]
-                var u = "$currentBase/stream?url=$encodedUrl&format=$encodedFmt"
-                if (!startTime.isNullOrBlank() && !endTime.isNullOrBlank()) {
-                    val encStart = URLEncoder.encode(startTime.trim(), "UTF-8")
-                    val encEnd = URLEncoder.encode(endTime.trim(), "UTF-8")
-                    u += "&start_time=$encStart&end_time=$encEnd"
+            val streamUrl = when {
+                turboFileUrl != null -> turboFileUrl!!
+                isDirectEndpoint -> cleanUrl
+                else -> {
+                    val currentBase = bases[(attempt - 1) % bases.size]
+                    var u = "$currentBase/stream?url=$encodedUrl&format=$encodedFmt"
+                    if (!startTime.isNullOrBlank() && !endTime.isNullOrBlank()) {
+                        val encStart = URLEncoder.encode(startTime.trim(), "UTF-8")
+                        val encEnd = URLEncoder.encode(endTime.trim(), "UTF-8")
+                        u += "&start_time=$encStart&end_time=$encEnd"
+                    }
+                    u
                 }
-                u
             }
 
             val initialSavedBytes = if (destinationFile.exists()) destinationFile.length() else 0L
@@ -779,28 +915,34 @@ object DownloadEngine {
                 }
 
                 val inputStream = body.byteStream()
-                val buffer = ByteArray(16 * 1024)
+                val buffer = ByteArray(64 * 1024)
                 var bytesRead: Int
                 var bytesThisSession = 0L
                 var lastTime = System.currentTimeMillis()
                 var bytesSinceLastTime = 0L
                 var hasEmittedFirstByte = false
 
+                fun mapPct(rawPct: Int): Int {
+                    if (rawPct < 0) return -1
+                    return if (usingTurboTransfer) (55 + (rawPct * 45) / 100).coerceIn(55, 99) else rawPct.coerceIn(1, 99)
+                }
+
                 val currentFileLength = destinationFile.length()
                 if (currentFileLength > 0L) {
                     val effectiveInitialTotal = if (authoritativeTotal > 0L) authoritativeTotal
                     else if (totalLength > 0L) maxOf(totalLength, currentFileLength)
                     else -1L
-                    val initialPercent = if (effectiveInitialTotal > 0L) {
+                    val rawPct = if (effectiveInitialTotal > 0L) {
                         ((currentFileLength * 100) / effectiveInitialTotal).toInt().coerceIn(1, 99)
                     } else -1
-                    onProgress(initialPercent, "", "", currentFileLength, effectiveInitialTotal)
+                    onProgress(mapPct(rawPct), "", "", currentFileLength, effectiveInitialTotal)
                 }
 
                 while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                     if (isCancelled()) {
                         raf.close()
                         response.close()
+                        activeServerTasks.remove(destinationFile.absolutePath)
                         throw CancellationException("Download cancelled by user")
                     }
                     if (isPaused()) {
@@ -829,7 +971,7 @@ object DownloadEngine {
                             totalLength > 0L -> currentLen + 524_288L
                             else -> -1L
                         }
-                        val percent = if (dynamicTotal > 0L) {
+                        val rawPct = if (dynamicTotal > 0L) {
                             ((currentLen * 100) / dynamicTotal).toInt().coerceIn(1, 99)
                         } else {
                             -1
@@ -841,7 +983,7 @@ object DownloadEngine {
                         } else {
                             ""
                         }
-                        onProgress(percent, speedStr, etaStr, currentLen, dynamicTotal)
+                        onProgress(mapPct(rawPct), speedStr, etaStr, currentLen, dynamicTotal)
                         lastTime = now
                         bytesSinceLastTime = 0L
                     }
@@ -859,6 +1001,7 @@ object DownloadEngine {
                 }
 
                 if (finalLength > 0L) {
+                    activeServerTasks.remove(destinationFile.absolutePath)
                     onProgress(100, "Done", "0s", finalLength, finalLength)
                     onTransferMetrics?.invoke(
                         StreamTransferMetrics(
