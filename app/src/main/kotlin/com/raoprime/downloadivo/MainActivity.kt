@@ -90,7 +90,7 @@ class MainActivity : ComponentActivity() {
         Coil.setImageLoader(imageLoader)
 
         val prefs = getSharedPreferences("downloadivo_prefs", Context.MODE_PRIVATE)
-        prefs.edit().putBoolean("has_seen_onboarding", true).apply()
+        var showOnboarding by mutableStateOf(!prefs.getBoolean("has_seen_onboarding", false) && intent?.action != Intent.ACTION_SEND && intent?.action != Intent.ACTION_VIEW)
 
         setContent {
             DownloadivoTheme {
@@ -98,22 +98,31 @@ class MainActivity : ComponentActivity() {
                     modifier = Modifier.fillMaxSize(),
                     color = MaterialTheme.colorScheme.background
                 ) {
-                    DownloadivoScreen(
-                        sharedUrl = sharedUrl,
-                        sharedFormat = sharedFormat,
-                        clipboardUrl = clipboardUrl,
-                        targetTabName = targetTabName,
-                        initialPlaybackUri = playbackUri,
-                        initialPlaybackTitle = playbackTitle,
-                        initialPlaybackIsAudio = playbackIsAudio,
-                        initialPlaybackDuration = playbackDuration,
-                        onClearInitialPlayback = { playbackUri = null },
-                        onClearTargetTab = { targetTabName = null },
-                        onClearClipboard = { clipboardUrl = null },
-                        onEnterPip = { enterPipMode() },
-                        inPipMode = inPipMode,
-                        onShowIntro = { }
-                    )
+                    if (showOnboarding) {
+                        OnboardingScreen(
+                            onFinish = {
+                                prefs.edit().putBoolean("has_seen_onboarding", true).apply()
+                                showOnboarding = false
+                            }
+                        )
+                    } else {
+                        DownloadivoScreen(
+                            sharedUrl = sharedUrl,
+                            sharedFormat = sharedFormat,
+                            clipboardUrl = clipboardUrl,
+                            targetTabName = targetTabName,
+                            initialPlaybackUri = playbackUri,
+                            initialPlaybackTitle = playbackTitle,
+                            initialPlaybackIsAudio = playbackIsAudio,
+                            initialPlaybackDuration = playbackDuration,
+                            onClearInitialPlayback = { playbackUri = null },
+                            onClearTargetTab = { targetTabName = null },
+                            onClearClipboard = { clipboardUrl = null },
+                            onEnterPip = { enterPipMode() },
+                            inPipMode = inPipMode,
+                            onShowIntro = { showOnboarding = true }
+                        )
+                    }
                 }
             }
         }
@@ -224,8 +233,9 @@ class MainActivity : ComponentActivity() {
     private fun checkClipboardForUrl() {
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
-            if (clipboard != null && clipboard.hasPrimaryClip()) {
-                val item = clipboard.primaryClip?.getItemAt(0)
+            val clip = clipboard?.primaryClip
+            if (clip != null && clip.itemCount > 0) {
+                val item = clip.getItemAt(0)
                 val text = item?.text?.toString() ?: ""
                 val extracted = extractUrl(text)
                 if (extracted.startsWith("http://") || extracted.startsWith("https://")) {

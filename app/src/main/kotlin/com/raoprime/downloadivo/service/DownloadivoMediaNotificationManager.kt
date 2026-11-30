@@ -19,6 +19,8 @@ import com.raoprime.downloadivo.DownloadivoApp
 import com.raoprime.downloadivo.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancelChildren
 import kotlinx.coroutines.launch
 
 class DownloadivoMediaNotificationManager(
@@ -34,10 +36,15 @@ class DownloadivoMediaNotificationManager(
     }
 
     private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-    private val scope = CoroutineScope(Dispatchers.Main)
+    private val scopeJob = SupervisorJob()
+    private val scope = CoroutineScope(Dispatchers.Main + scopeJob)
     private var isReceiverRegistered = false
-    private var lastThumbnailUrl: String? = null
-    private var cachedThumbnailBitmap: Bitmap? = null
+    private var isDismissed = false
+    @Volatile private var lastThumbnailUrl: String? = null
+    @Volatile private var cachedThumbnailBitmap: Bitmap? = null
+    @Volatile private var latestTitle: String = ""
+    @Volatile private var latestAuthor: String = ""
+    @Volatile private var latestIsPlaying: Boolean = false
 
     private val mediaActionReceiver = object : BroadcastReceiver() {
         override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -104,8 +111,17 @@ class DownloadivoMediaNotificationManager(
     }
 
     fun updateNotification(title: String, author: String, thumbnail: String, isPlaying: Boolean) {
-        if (thumbnail != lastThumbnailUrl && thumbnail.isNotBlank()) {
+        isDismissed = false
+        latestTitle = title
+        latestAuthor = author
+        latestIsPlaying = isPlaying
+
+        if (thumbnail.isBlank()) {
+            lastThumbnailUrl = null
+            cachedThumbnailBitmap = null
+        } else if (thumbnail != lastThumbnailUrl) {
             lastThumbnailUrl = thumbnail
+            cachedThumbnailBitmap = null
             scope.launch(Dispatchers.IO) {
                 try {
                     val loader = Coil.imageLoader(context)
@@ -114,9 +130,9 @@ class DownloadivoMediaNotificationManager(
                         .allowHardware(false)
                         .build()
                     val result = loader.execute(req)
-                    if (result is SuccessResult) {
+                    if (result is SuccessResult && !isDismissed && lastThumbnailUrl == thumbnail) {
                         cachedThumbnailBitmap = result.drawable.toBitmap(300, 300)
-                        postNotification(title, author, isPlaying)
+                        postNotification(latestTitle, latestAuthor, latestIsPlaying)
                     }
                 } catch (_: Exception) {}
             }
@@ -125,6 +141,7 @@ class DownloadivoMediaNotificationManager(
     }
 
     private fun postNotification(title: String, author: String, isPlaying: Boolean) {
+        if (isDismissed) return
         val contentIntent = Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
         }
@@ -132,39 +149,39 @@ class DownloadivoMediaNotificationManager(
             context,
             0,
             contentIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val playPauseIntent = Intent(ACTION_PLAY_PAUSE)
+        val playPauseIntent = Intent(ACTION_PLAY_PAUSE).setPackage(context.packageName)
         val playPausePendingIntent = PendingIntent.getBroadcast(
             context,
             1,
             playPauseIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val rewindIntent = Intent(ACTION_REWIND)
+        val rewindIntent = Intent(ACTION_REWIND).setPackage(context.packageName)
         val rewindPendingIntent = PendingIntent.getBroadcast(
             context,
             2,
             rewindIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val forwardIntent = Intent(ACTION_FORWARD)
+        val forwardIntent = Intent(ACTION_FORWARD).setPackage(context.packageName)
         val forwardPendingIntent = PendingIntent.getBroadcast(
             context,
             3,
             forwardIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
-        val dismissIntent = Intent(ACTION_DISMISS)
+        val dismissIntent = Intent(ACTION_DISMISS).setPackage(context.packageName)
         val dismissPendingIntent = PendingIntent.getBroadcast(
             context,
             4,
             dismissIntent,
-            PendingIntent.FLAG_UPDATE_CURRENT or (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) PendingIntent.FLAG_IMMUTABLE else 0)
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
 
         val playPauseIcon = if (isPlaying) android.R.drawable.ic_media_pause else android.R.drawable.ic_media_play
@@ -175,6 +192,7 @@ class DownloadivoMediaNotificationManager(
             .setContentTitle(if (title.isNotBlank()) title else "Downloadivo Playing")
             .setContentText(if (author.isNotBlank()) author else "Downloadivo Media Player")
             .setContentIntent(contentPendingIntent)
+            .setDeleteIntent(dismissPendingIntent)
             .setOngoing(isPlaying)
             .setAutoCancel(false)
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
@@ -194,6 +212,10 @@ class DownloadivoMediaNotificationManager(
     }
 
     fun dismiss() {
+        isDismissed = true
+        scopeJob.cancelChildren()
+        lastThumbnailUrl = null
+        cachedThumbnailBitmap = null
         try {
             notificationManager.cancel(NOTIFICATION_ID)
         } catch (_: Exception) {}

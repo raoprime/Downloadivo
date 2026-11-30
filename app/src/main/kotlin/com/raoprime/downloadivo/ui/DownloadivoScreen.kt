@@ -168,8 +168,16 @@ fun DownloadivoScreen(
     var activeUpdateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
 
-    // Automatic silent check for in-app updates on startup
+    // Restore custom backend endpoint & trigger in-app update check on startup
     LaunchedEffect(Unit) {
+        val prefs = context.getSharedPreferences("downloadivo_prefs", Context.MODE_PRIVATE)
+        val savedCustomUrl = prefs.getString("custom_backend_url", "")?.trim()?.trimEnd('/') ?: ""
+        if (savedCustomUrl.startsWith("http://") || savedCustomUrl.startsWith("https://")) {
+            DownloadEngine.activeBaseUrl = savedCustomUrl
+            DownloadEngine.directStreamBaseUrl = savedCustomUrl
+            DownloadEngine.isCustomBaseUrl = (savedCustomUrl != DownloadEngine.DEFAULT_CLOUD_URL.trimEnd('/'))
+        }
+        DownloadEngine.isCloudTurboEnabled = prefs.getBoolean("cloud_turbo_enabled", true)
         delay(1200) // Brief grace period for smooth startup
         val update = UpdateManager.checkForUpdates(BuildConfig.VERSION_CODE)
         if (update != null) {
@@ -262,11 +270,12 @@ fun DownloadivoScreen(
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
             val uri = Uri.parse(safeUriStr)
-            val item = if (isAudio) {
-                MediaItem.Builder().setUri(uri).setMimeType(MimeTypes.AUDIO_MPEG).build()
-            } else {
-                MediaItem.Builder().setUri(uri).build()
+            val lowerUri = safeUriStr.lowercase()
+            val itemBuilder = MediaItem.Builder().setUri(uri)
+            if (isAudio && (lowerUri.contains(".mp3") || lowerUri.contains("stream.mp3") || lowerUri.contains("format=mp3") || lowerUri.contains("format=320k") || lowerUri.contains("format=256k") || lowerUri.contains("format=192k") || lowerUri.contains("format=128k"))) {
+                itemBuilder.setMimeType(MimeTypes.AUDIO_MPEG)
             }
+            val item = itemBuilder.build()
             exoPlayer.setMediaItem(item)
             exoPlayer.prepare()
             exoPlayer.playWhenReady = true
@@ -434,6 +443,7 @@ fun DownloadivoScreen(
     var lastCompletedThumbnail by remember { mutableStateOf("") }
     var lastCompletedAuthor by remember { mutableStateOf("") }
 
+    var hidePillJob by remember { mutableStateOf<Job?>(null) }
     LaunchedEffect(Unit) {
         DownloadService.currentTask.collect { task ->
             if (task.status == DownloadStatus.SUCCESS && task.title.isNotBlank()) {
@@ -443,8 +453,11 @@ fun DownloadivoScreen(
                 lastCompletedDuration = task.duration
                 lastCompletedThumbnail = task.thumbnail
                 showCompletionPill = true
-                delay(5000)
-                showCompletionPill = false
+                hidePillJob?.cancel()
+                hidePillJob = coroutineScope.launch {
+                    delay(5000)
+                    showCompletionPill = false
+                }
             }
         }
     }
@@ -783,10 +796,7 @@ fun DownloadivoScreen(
                             targetTaskId = scrollToTaskId,
                             onClearTargetTaskId = { scrollToTaskId = null },
                             onCancelCurrent = {
-                                val cancelIntent = Intent(context, DownloadService::class.java).apply {
-                                    action = DownloadService.ACTION_CANCEL_DOWNLOAD
-                                }
-                                context.startService(cancelIntent)
+                                DownloadService.cancelAll(context)
                             },
                             onCancelAll = {
                                 DownloadService.cancelAll(context)
@@ -807,10 +817,7 @@ fun DownloadivoScreen(
                                 )
                             },
                             onDismissError = {
-                                val cancelIntent = Intent(context, DownloadService::class.java).apply {
-                                    action = DownloadService.ACTION_CANCEL_DOWNLOAD
-                                }
-                                context.startService(cancelIntent)
+                                DownloadService.cancelAll(context)
                             },
                             onNavigateHome = { currentTab = AppTab.HOME }
                         )
@@ -835,9 +842,10 @@ fun DownloadivoScreen(
                         onShare = { task ->
                             task.filePath?.let { uriStr ->
                                 try {
+                                    val shareUri = resolveShareableUri(context, uriStr)
                                     val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                         type = if (task.isAudio) "audio/*" else "video/*"
-                                        putExtra(Intent.EXTRA_STREAM, Uri.parse(uriStr))
+                                        putExtra(Intent.EXTRA_STREAM, shareUri)
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
                                     context.startActivity(Intent.createChooser(shareIntent, "Share Media"))
@@ -849,8 +857,9 @@ fun DownloadivoScreen(
                         onOpenExternal = { task ->
                             task.filePath?.let { uriStr ->
                                 try {
+                                    val viewUri = resolveShareableUri(context, uriStr)
                                     val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                                        setDataAndType(Uri.parse(uriStr), if (task.isAudio) "audio/*" else "video/*")
+                                        setDataAndType(viewUri, if (task.isAudio) "audio/*" else "video/*")
                                         addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
                                     }
                                     context.startActivity(Intent.createChooser(viewIntent, "Play with"))
@@ -863,8 +872,12 @@ fun DownloadivoScreen(
                             HapticUtil.lightClick(context)
                             task.filePath?.let { uriStr ->
                                 try {
-                                    val fileUri = Uri.parse(uriStr)
-                                    context.contentResolver.delete(fileUri, null, null)
+                                    if (uriStr.startsWith("content://")) {
+                                        context.contentResolver.delete(Uri.parse(uriStr), null, null)
+                                    } else {
+                                        val rawPath = if (uriStr.startsWith("file://")) Uri.parse(uriStr).path else uriStr
+                                        if (!rawPath.isNullOrBlank()) File(rawPath).delete()
+                                    }
                                 } catch (_: Exception) {}
                             }
                             DownloadRepository.removeTask(task.id)
@@ -1038,21 +1051,37 @@ fun DownloadivoScreen(
                         onQualitySelected = { newQuality ->
                             activePlaybackCurrentQuality = newQuality
                             if (activePlaybackOriginalUrl.isNotBlank()) {
+                                val resumePos = try { exoPlayer.currentPosition.coerceAtLeast(0L) } catch (_: Exception) { 0L }
                                 activePlaybackUri = DownloadEngine.getStreamUrl(
                                     activePlaybackOriginalUrl,
                                     newQuality,
                                     activePlaybackCurrentAudioTrack
                                 )
+                                if (resumePos > 0L) {
+                                    coroutineScope.launch {
+                                        delay(300)
+                                        try { exoPlayer.seekTo(resumePos) } catch (_: Exception) {}
+                                    }
+                                }
                             }
                         },
                         onAudioTrackSelected = { newAudio ->
                             activePlaybackCurrentAudioTrack = newAudio
                             if (activePlaybackOriginalUrl.isNotBlank()) {
+                                val resumePos = try { exoPlayer.currentPosition.coerceAtLeast(0L) } catch (_: Exception) { 0L }
                                 activePlaybackUri = DownloadEngine.getStreamUrl(
                                     activePlaybackOriginalUrl,
                                     activePlaybackCurrentQuality,
                                     newAudio
                                 )
+                                if (resumePos > 0L) {
+                                    coroutineScope.launch {
+                                        delay(300)
+                                        try { exoPlayer.seekTo(resumePos) } catch (_: Exception) {}
+                                    }
+                                }
+                            } else {
+                                Toast.makeText(context, "Audio track switching is only available for online streams", Toast.LENGTH_SHORT).show()
                             }
                         },
                         onEnterPip = onEnterPip,
@@ -1615,10 +1644,11 @@ private fun HomeDownloaderTab(
         }
     }
 
-    // Auto-inspect when a valid URL is entered or pasted into inputUrl
+    // Auto-inspect when a single valid URL is entered or pasted into inputUrl
     LaunchedEffect(inputUrl) {
         val trimmed = inputUrl.trim()
-        if ((trimmed.startsWith("http://") || trimmed.startsWith("https://")) && trimmed.contains(".") && trimmed.length > 10) {
+        val urls = DownloadEngine.extractAllUrls(trimmed)
+        if (urls.size == 1 && (trimmed.startsWith("http://") || trimmed.startsWith("https://")) && trimmed.contains(".") && trimmed.length > 10) {
             if (resolvedInfo == null && !isResolving) {
                 kotlinx.coroutines.delay(650)
                 if (inputUrl.trim() == trimmed && resolvedInfo == null && !isResolving) {
@@ -1630,6 +1660,7 @@ private fun HomeDownloaderTab(
 
     if (resolvedInfo == null && !isResolving) {
         val restingScrollState = rememberScrollState()
+        val detectedBatchUrls = remember(inputUrl) { DownloadEngine.extractAllUrls(inputUrl) }
         Box(
             modifier = Modifier.fillMaxSize(),
             contentAlignment = Alignment.Center
@@ -1785,7 +1816,8 @@ private fun HomeDownloaderTab(
                                 onSearch = {
                                     keyboardController?.hide()
                                     focusManager.clearFocus()
-                                    if (inputUrl.startsWith("http")) onInspect(inputUrl)
+                                    val t = inputUrl.trim()
+                                    if (t.startsWith("http://") || t.startsWith("https://")) onInspect(t)
                                 }
                             ),
                             decorationBox = { innerTextField ->
@@ -1839,7 +1871,8 @@ private fun HomeDownloaderTab(
                                         HapticUtil.mediumClick(context)
                                         keyboardController?.hide()
                                         focusManager.clearFocus()
-                                        if (inputUrl.startsWith("http")) onInspect(inputUrl)
+                                        val t = inputUrl.trim()
+                                        if (t.startsWith("http://") || t.startsWith("https://")) onInspect(t)
                                     },
                                     shape = RoundedCornerShape(10.dp),
                                     color = TextCrisp,
@@ -1862,8 +1895,9 @@ private fun HomeDownloaderTab(
                             Surface(
                                 onClick = {
                                     if (isResolving) return@Surface
-                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    val clip = clipboard.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+                                    val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                                    val primaryClip = clipboard?.primaryClip
+                                    val clip = if (primaryClip != null && primaryClip.itemCount > 0) primaryClip.getItemAt(0)?.text?.toString() ?: "" else ""
                                     val clean = DownloadEngine.sanitizeUrl(clip)
                                     if (clean.startsWith("http")) {
                                         HapticUtil.mediumClick(context)
@@ -1915,9 +1949,87 @@ private fun HomeDownloaderTab(
                     }
                 }
 
-                // Quick Action Buttons directly beneath center input when a link is pasted or typed
+                // Multi-link Batch Queue Mode Card OR single-link Quick Action Buttons
+                if (detectedBatchUrls.size > 1) {
+                    Surface(
+                        shape = RoundedCornerShape(14.dp),
+                        color = SurfaceElevated,
+                        border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 14.dp)
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(Icons.Default.Layers, contentDescription = null, tint = TextCrisp, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(text = "Batch Queue Mode", style = Typography.titleSmall, color = TextCrisp)
+                                }
+                                Surface(shape = RoundedCornerShape(6.dp), color = SurfaceHighlight) {
+                                    Text(
+                                        text = "${detectedBatchUrls.size} LINKS",
+                                        fontSize = 10.sp,
+                                        fontWeight = FontWeight.Bold,
+                                        color = TextCrisp,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Text(
+                                text = "Queue all ${detectedBatchUrls.size} items simultaneously into turbo background engine.",
+                                style = Typography.bodySmall,
+                                color = TextSecondary
+                            )
+                            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                Button(
+                                    onClick = {
+                                        HapticUtil.heavyClick(context)
+                                        keyboardController?.hide()
+                                        focusManager.clearFocus()
+                                        detectedBatchUrls.forEach { u -> onInstantDownload(u, "best") }
+                                        onClear()
+                                    },
+                                    modifier = Modifier.weight(1f).height(46.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = TextCrisp, contentColor = CanvasDark)
+                                ) {
+                                    Icon(Icons.Default.Download, contentDescription = null, tint = CanvasDark, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("All Videos (${detectedBatchUrls.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = CanvasDark)
+                                }
+                                Button(
+                                    onClick = {
+                                        HapticUtil.heavyClick(context)
+                                        keyboardController?.hide()
+                                        focusManager.clearFocus()
+                                        detectedBatchUrls.forEach { u -> onInstantDownload(u, "mp3") }
+                                        onClear()
+                                    },
+                                    modifier = Modifier.weight(1f).height(46.dp),
+                                    shape = RoundedCornerShape(10.dp),
+                                    colors = ButtonDefaults.buttonColors(containerColor = SurfaceDark, contentColor = TextCrisp),
+                                    border = androidx.compose.foundation.BorderStroke(1.dp, BorderSubtle)
+                                ) {
+                                    Icon(Icons.Default.MusicNote, contentDescription = null, tint = TextCrisp, modifier = Modifier.size(16.dp))
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text("All MP3s (${detectedBatchUrls.size})", fontSize = 12.sp, fontWeight = FontWeight.Bold, color = TextCrisp)
+                                }
+                            }
+                        }
+                    }
+                } else {
+                // Quick Action Buttons directly beneath center input when a single link is pasted or typed
+                val trimmedQuickUrl = inputUrl.trim()
                 AnimatedVisibility(
-                    visible = inputUrl.isNotBlank() && (inputUrl.startsWith("http://") || inputUrl.startsWith("https://")),
+                    visible = trimmedQuickUrl.isNotBlank() && (trimmedQuickUrl.startsWith("http://") || trimmedQuickUrl.startsWith("https://")),
                     enter = fadeIn() + expandVertically(),
                     exit = fadeOut() + shrinkVertically()
                 ) {
@@ -1932,7 +2044,7 @@ private fun HomeDownloaderTab(
                                     HapticUtil.mediumClick(context)
                                     keyboardController?.hide()
                                     focusManager.clearFocus()
-                                    onInspect(inputUrl)
+                                    onInstantDownload(trimmedQuickUrl, "best")
                                 },
                                 modifier = Modifier.weight(1f).height(46.dp),
                                 shape = RoundedCornerShape(12.dp),
@@ -1959,7 +2071,7 @@ private fun HomeDownloaderTab(
                                     HapticUtil.mediumClick(context)
                                     keyboardController?.hide()
                                     focusManager.clearFocus()
-                                    onInstantDownload(inputUrl, "mp3")
+                                    onInstantDownload(trimmedQuickUrl, "mp3")
                                 },
                                 modifier = Modifier.weight(1f).height(46.dp),
                                 shape = RoundedCornerShape(12.dp),
@@ -1983,6 +2095,7 @@ private fun HomeDownloaderTab(
                             }
                         }
                     }
+                }
                 }
             }
         }
@@ -2920,12 +3033,19 @@ private fun QueueTab(
         }
     }
 
-    // Rapid action debounce to avoid multiple triggers on fast taps
+    // Rapid action debounce with automatic recovery so transient failed taps never lock UI
     var pendingActionTaskId by remember { mutableStateOf<String?>(null) }
     var isNewDownloadTriggered by remember { mutableStateOf(false) }
 
-    LaunchedEffect(currentTask.id, queuedTasks.size) {
-        pendingActionTaskId = null
+    LaunchedEffect(activeJobs.isEmpty()) {
+        if (activeJobs.isEmpty()) isNewDownloadTriggered = false
+    }
+
+    LaunchedEffect(currentTask.id, queuedTasks.size, pendingActionTaskId) {
+        if (pendingActionTaskId != null) {
+            delay(1500)
+            pendingActionTaskId = null
+        }
     }
 
     if (activeJobs.isEmpty()) {
@@ -4512,7 +4632,7 @@ private fun SettingsTab(
     }
 
     // Default base URL
-    val defaultUrl = "https://downloadivo.vercel.app"
+    val defaultUrl = DownloadEngine.DEFAULT_CLOUD_URL
 
     // Server Endpoint State
     var backendUrlInput by rememberSaveable {
@@ -4972,7 +5092,7 @@ private fun SettingsTab(
                     )
 
                     Text(
-                        text = "Default: https://downloadivo.vercel.app",
+                        text = "Default: ${DownloadEngine.DEFAULT_CLOUD_URL}",
                         style = Typography.bodySmall.copy(fontSize = 11.sp),
                         color = TextTertiary
                     )
@@ -5030,9 +5150,15 @@ private fun SettingsTab(
                             // Save button
                             Button(
                                 onClick = {
-                                    HapticUtil.mediumClick(context)
                                     val clean = backendUrlInput.trim().trimEnd('/')
+                                    if (!clean.startsWith("http://") && !clean.startsWith("https://")) {
+                                        Toast.makeText(context, "URL must start with http:// or https://", Toast.LENGTH_SHORT).show()
+                                        return@Button
+                                    }
+                                    HapticUtil.mediumClick(context)
                                     DownloadEngine.activeBaseUrl = clean
+                                    DownloadEngine.directStreamBaseUrl = clean
+                                    DownloadEngine.isCustomBaseUrl = (clean != defaultUrl.trimEnd('/'))
                                     prefs.edit().putString("custom_backend_url", clean).apply()
                                     Toast.makeText(context, "Server address saved", Toast.LENGTH_SHORT).show()
                                 },
@@ -5052,6 +5178,8 @@ private fun SettingsTab(
                                     HapticUtil.lightClick(context)
                                     backendUrlInput = defaultUrl
                                     DownloadEngine.activeBaseUrl = defaultUrl
+                                    DownloadEngine.directStreamBaseUrl = defaultUrl
+                                    DownloadEngine.isCustomBaseUrl = false
                                     prefs.edit().remove("custom_backend_url").apply()
                                     testStatus = null
                                     Toast.makeText(context, "Reset to default server", Toast.LENGTH_SHORT).show()
@@ -5254,14 +5382,29 @@ private fun formatByteSize(bytes: Long): String {
     }
 }
 
+private fun resolveShareableUri(context: Context, uriStr: String): Uri {
+    if (uriStr.startsWith("content://")) {
+        return Uri.parse(uriStr)
+    }
+    val rawPath = if (uriStr.startsWith("file://")) (Uri.parse(uriStr).path ?: uriStr.removePrefix("file://")) else uriStr
+    val f = File(rawPath)
+    if (f.exists()) {
+        return androidx.core.content.FileProvider.getUriForFile(
+            context,
+            "${context.packageName}.fileprovider",
+            f
+        )
+    }
+    return Uri.parse(uriStr)
+}
+
 private fun isNetworkAvailable(context: Context): Boolean {
     val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         ?: return false
     return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
     } else {
         @Suppress("DEPRECATION")
         cm.activeNetworkInfo?.isConnected == true

@@ -125,12 +125,24 @@ class DownloadService : Service() {
             }
         }
 
+        private fun safeDispatchService(context: Context, intent: Intent) {
+            try {
+                context.startService(intent)
+            } catch (_: Exception) {
+                try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        context.startForegroundService(intent)
+                    }
+                } catch (_: Exception) {}
+            }
+        }
+
         fun pauseDownload(context: Context, taskId: String) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_PAUSE_DOWNLOAD
                 putExtra(EXTRA_TASK_ID, taskId)
             }
-            context.startService(intent)
+            safeDispatchService(context, intent)
         }
 
         fun resumeDownload(context: Context, taskId: String) {
@@ -150,14 +162,14 @@ class DownloadService : Service() {
                 action = ACTION_REMOVE_QUEUED
                 putExtra(EXTRA_TASK_ID, taskId)
             }
-            context.startService(intent)
+            safeDispatchService(context, intent)
         }
 
         fun cancelAll(context: Context) {
             val intent = Intent(context, DownloadService::class.java).apply {
                 action = ACTION_CANCEL_ALL
             }
-            context.startService(intent)
+            safeDispatchService(context, intent)
         }
     }
 
@@ -179,7 +191,9 @@ class DownloadService : Service() {
     override fun onCreate() {
         super.onCreate()
         val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Downloadivo:WakeLock")
+        wakeLock = powerManager.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "Downloadivo:WakeLock").apply {
+            setReferenceCounted(false)
+        }
         connectivityManager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
         registerNetworkCallback()
     }
@@ -200,12 +214,16 @@ class DownloadService : Service() {
             networkCallback = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
                     isNetworkAvailable = true
-                    handleConnectivityRestored()
+                    scope.launch(Dispatchers.Main) {
+                        handleConnectivityRestored()
+                    }
                 }
 
                 override fun onLost(network: Network) {
                     isNetworkAvailable = false
-                    handleConnectivityLost()
+                    scope.launch(Dispatchers.Main) {
+                        handleConnectivityLost()
+                    }
                 }
             }
             cm.registerNetworkCallback(request, networkCallback!!)
@@ -477,17 +495,7 @@ class DownloadService : Service() {
                     destinationFile = partFile,
                     startTime = item.startTime,
                     endTime = item.endTime,
-                    expectedTotalBytes = if (item.expectedBytes > 0L) item.expectedBytes else {
-                        val fmtL = item.format.lowercase()
-                        when {
-                            fmtL.contains("mp3") || fmtL.contains("audio") || fmtL.contains("m4a") -> 7 * 1024 * 1024L
-                            fmtL.contains("1080") -> 50 * 1024 * 1024L
-                            fmtL.contains("720") -> 25 * 1024 * 1024L
-                            fmtL.contains("480") -> 15 * 1024 * 1024L
-                            fmtL.contains("4k") || fmtL.contains("2160") -> 200 * 1024 * 1024L
-                            else -> 35 * 1024 * 1024L
-                        }
-                    },
+                    expectedTotalBytes = item.expectedBytes,
                     isCancelled = { downloadJob?.isActive != true },
                     onProgress = { percent, speed, eta, current, total ->
                         val updated = _currentTask.value.copy(

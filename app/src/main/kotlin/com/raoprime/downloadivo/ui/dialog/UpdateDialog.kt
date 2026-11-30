@@ -41,8 +41,14 @@ fun UpdateDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
-    val coroutineScope = rememberCoroutineScope()
     val updateState by UpdateManager.updateState.collectAsState()
+    var isStartPending by remember(updateInfo.versionCode) { mutableStateOf(false) }
+
+    LaunchedEffect(updateInfo.versionCode) {
+        if (updateState is UpdateState.Error || updateState is UpdateState.UpToDate) {
+            UpdateManager.resetState()
+        }
+    }
 
     Dialog(
         onDismissRequest = {
@@ -265,9 +271,13 @@ fun UpdateDialog(
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             Button(
+                                enabled = !isStartPending,
                                 onClick = {
-                                    coroutineScope.launch {
-                                        UpdateManager.downloadUpdate(context, updateInfo)
+                                    isStartPending = true
+                                    HapticUtil.heavyClick(context)
+                                    UpdateManager.startBackgroundDownload(context.applicationContext, updateInfo) { apk ->
+                                        isStartPending = false
+                                        if (apk != null) UpdateManager.promptInstall(context, apk)
                                     }
                                 },
                                 shape = RoundedCornerShape(12.dp),
@@ -312,10 +322,12 @@ fun UpdateDialog(
                             }
 
                             Button(
+                                enabled = !isStartPending,
                                 onClick = {
+                                    isStartPending = true
                                     HapticUtil.heavyClick(context)
-                                    coroutineScope.launch {
-                                        val apk = UpdateManager.downloadUpdate(context, updateInfo)
+                                    UpdateManager.startBackgroundDownload(context.applicationContext, updateInfo) { apk ->
+                                        isStartPending = false
                                         if (apk != null) {
                                             UpdateManager.promptInstall(context, apk)
                                         }

@@ -60,6 +60,7 @@ import com.raoprime.downloadivo.ui.theme.*
 import coil.compose.AsyncImage
 import androidx.compose.ui.layout.ContentScale
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 @kotlin.OptIn(UnstableApi::class, ExperimentalMaterial3Api::class)
 @Composable
@@ -95,10 +96,12 @@ fun BuiltInPlayerSheet(
     var isFirstFrameRendered by remember(mediaUri) { mutableStateOf(false) }
     var playerError by remember { mutableStateOf<String?>(null) }
     var showFullscreenControls by remember { mutableStateOf(true) }
-    var currentSpeed by remember { mutableFloatStateOf(1.0f) }
+    var currentSpeed by remember { mutableFloatStateOf(try { exoPlayer.playbackParameters.speed } catch (_: Exception) { 1.0f }) }
     var isZoomToFill by remember { mutableStateOf(false) }
-    var autoRetryCount by remember { mutableIntStateOf(0) }
+    var autoRetryCount by remember(mediaUri) { mutableIntStateOf(0) }
     var videoAspectRatio by remember { mutableFloatStateOf(16f / 9f) }
+    val retryScope = rememberCoroutineScope()
+    var retryJob by remember(mediaUri) { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     val mediaNotificationManager = remember(context, exoPlayer) {
         com.raoprime.downloadivo.service.DownloadivoMediaNotificationManager(context, exoPlayer)
@@ -134,8 +137,8 @@ fun BuiltInPlayerSheet(
     }
 
     // Playback Progress & Duration
-    var currentPositionMs by remember { mutableLongStateOf(exoPlayer.currentPosition) }
-    var durationMs by remember(duration) { mutableLongStateOf(DownloadEngine.parseDurationToMillis(duration)) }
+    var currentPositionMs by remember(mediaUri) { mutableLongStateOf(exoPlayer.currentPosition.coerceAtLeast(0L)) }
+    var durationMs by remember(mediaUri, duration) { mutableLongStateOf(DownloadEngine.parseDurationToMillis(duration)) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPositionMs by remember { mutableLongStateOf(0L) }
     var lastSeekTimestamp by remember { mutableLongStateOf(0L) }
@@ -241,11 +244,12 @@ fun BuiltInPlayerSheet(
                 isFirstFrameRendered = false
                 playerError = null
                 isBuffering = true
-                val item = if (isAudio) {
-                    MediaItem.Builder().setUri(uri).setMimeType(MimeTypes.AUDIO_MPEG).build()
-                } else {
-                    MediaItem.Builder().setUri(uri).build()
+                val lowerUri = safeUriStr.lowercase()
+                val itemBuilder = MediaItem.Builder().setUri(uri)
+                if (isAudio && (lowerUri.contains(".mp3") || lowerUri.contains("stream.mp3") || lowerUri.contains("format=mp3") || lowerUri.contains("format=320k") || lowerUri.contains("format=256k") || lowerUri.contains("format=192k") || lowerUri.contains("format=128k"))) {
+                    itemBuilder.setMimeType(MimeTypes.AUDIO_MPEG)
                 }
+                val item = itemBuilder.build()
                 exoPlayer.setMediaItem(item)
                 exoPlayer.prepare()
                 exoPlayer.playWhenReady = true
@@ -261,9 +265,9 @@ fun BuiltInPlayerSheet(
         }
     }
 
-    // Ticker for currentPosition with seek-debounce and crash protection
-    LaunchedEffect(exoPlayer) {
-        while (true) {
+    // Ticker for currentPosition (only ticks actively while playing or buffering to save battery)
+    LaunchedEffect(exoPlayer, isPlaying, isBuffering) {
+        while (isPlaying || isBuffering) {
             val now = System.currentTimeMillis()
             if (!isScrubbing && (now - lastSeekTimestamp > 400L)) {
                 try {
@@ -277,12 +281,6 @@ fun BuiltInPlayerSheet(
                     }
                 } catch (_: Exception) {}
             }
-            try {
-                val p = exoPlayer.isPlaying
-                if (p != isPlaying) {
-                    isPlaying = p
-                }
-            } catch (_: Exception) {}
             delay(250)
         }
     }
@@ -328,10 +326,16 @@ fun BuiltInPlayerSheet(
             override fun onPlayerError(error: PlaybackException) {
                 isBuffering = false
                 if (autoRetryCount < 3) {
-                    autoRetryCount++
+                    val attemptNum = ++autoRetryCount
                     isBuffering = true
-                    exoPlayer.prepare()
-                    exoPlayer.play()
+                    retryJob?.cancel()
+                    retryJob = retryScope.launch {
+                        delay(1200L * attemptNum)
+                        try {
+                            exoPlayer.prepare()
+                            exoPlayer.play()
+                        } catch (_: Exception) {}
+                    }
                 } else {
                     playerError = error.localizedMessage ?: "Stream connection error (${error.errorCodeName})"
                 }
@@ -343,17 +347,20 @@ fun BuiltInPlayerSheet(
         }
     }
 
-    // Disc rotation for Audio Mode
-    val infiniteTransition = rememberInfiniteTransition(label = "audio_spin")
-    val rotation by infiniteTransition.animateFloat(
-        initialValue = 0f,
-        targetValue = 360f,
-        animationSpec = infiniteRepeatable(
-            animation = tween(durationMillis = 6000, easing = LinearEasing),
-            repeatMode = RepeatMode.Restart
-        ),
-        label = "rotation"
-    )
+    // Disc rotation for Audio Mode (only animates while actively playing)
+    val rotation = if (isAudio && isPlaying) {
+        val infiniteTransition = rememberInfiniteTransition(label = "audio_spin")
+        val animVal by infiniteTransition.animateFloat(
+            initialValue = 0f,
+            targetValue = 360f,
+            animationSpec = infiniteRepeatable(
+                animation = tween(durationMillis = 6000, easing = LinearEasing),
+                repeatMode = RepeatMode.Restart
+            ),
+            label = "rotation"
+        )
+        animVal
+    } else 0f
 
     Surface(
         modifier = Modifier
@@ -682,6 +689,7 @@ fun BuiltInPlayerSheet(
                             },
                             update = { pv ->
                                 try {
+                                    pv.keepScreenOn = isPlaying
                                     if (pv.player != exoPlayer) {
                                         pv.player = exoPlayer
                                     }
@@ -748,8 +756,10 @@ fun BuiltInPlayerSheet(
                                     if (isFullscreen) {
                                         showFullscreenControls = !showFullscreenControls
                                     } else {
-                                        if (isPlaying) exoPlayer.pause() else exoPlayer.play()
-                                        isPlaying = !isPlaying
+                                        if (isPlaying) exoPlayer.pause() else {
+                                            if (exoPlayer.playbackState == Player.STATE_ENDED) exoPlayer.seekTo(0L)
+                                            exoPlayer.play()
+                                        }
                                     }
                                 }
                             )
@@ -835,6 +845,7 @@ fun BuiltInPlayerSheet(
                             Button(
                                 onClick = {
                                     playerError = null
+                                    autoRetryCount = 0
                                     isBuffering = true
                                     exoPlayer.prepare()
                                     exoPlayer.play()
@@ -852,7 +863,7 @@ fun BuiltInPlayerSheet(
                 // Fullscreen On-Screen Overlay Controls
                 if (isFullscreen) {
                     androidx.compose.animation.AnimatedVisibility(
-                        visible = showFullscreenControls || !isPlaying,
+                        visible = showFullscreenControls,
                         enter = fadeIn(tween(180)),
                         exit = fadeOut(tween(180)),
                         modifier = Modifier.fillMaxSize()
@@ -1156,10 +1167,9 @@ fun BuiltInPlayerSheet(
                                 try {
                                     if (isPlaying) {
                                         exoPlayer.pause()
-                                        isPlaying = false
                                     } else {
+                                        if (exoPlayer.playbackState == Player.STATE_ENDED) exoPlayer.seekTo(0L)
                                         exoPlayer.play()
-                                        isPlaying = true
                                     }
                                 } catch (_: Exception) {}
                             }

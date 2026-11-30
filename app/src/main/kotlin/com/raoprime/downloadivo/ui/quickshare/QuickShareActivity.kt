@@ -142,6 +142,8 @@ class QuickShareActivity : ComponentActivity() {
         val newUrl = extractUrl(rawText)
         if (newUrl.isNotBlank()) {
             activeUrl = newUrl
+        } else {
+            Toast.makeText(this, "No valid link found in shared content", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -175,11 +177,13 @@ fun QuickShareOverlay(
     var isQualityExpanded by remember { mutableStateOf(false) }
     var isSubmitting by remember { mutableStateOf(false) }
 
-    // Monotonic request binding so late results from an old link never overwrite new link
+    // Monotonic request binding + Job cancellation so late/aborted links never linger
     var currentRequestId by remember { mutableStateOf(0) }
+    var activeResolveJob by remember { mutableStateOf<kotlinx.coroutines.Job?>(null) }
 
     fun startResolution(targetUrl: String) {
         val reqId = ++currentRequestId
+        activeResolveJob?.cancel()
         isResolving = true
         resolveError = null
         resolvedInfo = null
@@ -187,7 +191,7 @@ fun QuickShareOverlay(
         selectedFormat = "best"
         isSubmitting = false
 
-        coroutineScope.launch {
+        activeResolveJob = coroutineScope.launch {
             val res = DownloadEngine.fetchMediaInfo(targetUrl)
             if (reqId == currentRequestId) {
                 isResolving = false
@@ -799,6 +803,8 @@ fun QuickShareOverlay(
             }
 
             // ── 4. DIRECT DOWNLOAD ACTIONS (NO CLIPPING, ADAPTIVE STACKING) ──
+            val canDownloadOrAct = !isSubmitting && (resolvedInfo != null || videoAction != OutputAction.DOWNLOAD)
+            val canAudioOrAct = !isSubmitting && (resolvedInfo != null || audioAction != OutputAction.DOWNLOAD)
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                 val density = LocalDensity.current
                 val fontScale = density.fontScale
@@ -813,7 +819,7 @@ fun QuickShareOverlay(
                             label = videoActionLabel,
                             icon = videoActionIcon,
                             isPrimary = true,
-                            enabled = !isSubmitting,
+                            enabled = canDownloadOrAct,
                             onClick = { handleVideoClick() },
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -821,7 +827,7 @@ fun QuickShareOverlay(
                             label = audioActionLabel,
                             icon = audioActionIcon,
                             isPrimary = false,
-                            enabled = !isSubmitting,
+                            enabled = canAudioOrAct,
                             onClick = { handleAudioClick() },
                             modifier = Modifier.fillMaxWidth()
                         )
@@ -835,7 +841,7 @@ fun QuickShareOverlay(
                             label = videoActionLabel,
                             icon = videoActionIcon,
                             isPrimary = true,
-                            enabled = !isSubmitting,
+                            enabled = canDownloadOrAct,
                             onClick = { handleVideoClick() },
                             modifier = Modifier.weight(1f)
                         )
@@ -843,7 +849,7 @@ fun QuickShareOverlay(
                             label = audioActionLabel,
                             icon = audioActionIcon,
                             isPrimary = false,
-                            enabled = !isSubmitting,
+                            enabled = canAudioOrAct,
                             onClick = { handleAudioClick() },
                             modifier = Modifier.weight(1f)
                         )
@@ -857,9 +863,11 @@ fun QuickShareOverlay(
                     .fillMaxWidth()
                     .clip(RoundedCornerShape(8.dp))
                     .clickable(
+                        enabled = !isSubmitting,
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {
+                        isSubmitting = true
                         HapticUtil.lightClick(context)
                         onOpenApp(url, selectedFormat)
                     }
@@ -956,7 +964,7 @@ private fun extractMediaKey(rawUrl: String): String {
     val igMatch = Regex("""instagram\.com/(?:[a-zA-Z0-9_\.]+/)?(?:reel|reels|p|tv|share/reel|share/p|share/r)/([a-zA-Z0-9_-]+)""").find(clean)
     if (igMatch != null) return "ig:${igMatch.groupValues[1]}"
 
-    val ttMatch = Regex("""tiktok\.com/(?:@[^/]+/video/|v/|t/)?([0-9a-zA-Z_-]+)""").find(clean)
+    val ttMatch = Regex("""tiktok\.com/(?:@[^/]+/video/|v/|t/)([0-9a-zA-Z_-]+)""").find(clean)
     if (ttMatch != null && ttMatch.groupValues[1].length > 5) return "tt:${ttMatch.groupValues[1]}"
 
     val xMatch = Regex("""(?:twitter\.com|x\.com)/[^/]+/status/([0-9]+)""").find(clean)

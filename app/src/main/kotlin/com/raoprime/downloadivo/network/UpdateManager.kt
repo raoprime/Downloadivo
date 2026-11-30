@@ -12,10 +12,14 @@ import android.widget.Toast
 import androidx.core.content.FileProvider
 import com.raoprime.downloadivo.BuildConfig
 import com.raoprime.downloadivo.model.AppUpdateInfo
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -38,6 +42,20 @@ object UpdateManager {
 
     private val _updateState = MutableStateFlow<UpdateState>(UpdateState.Idle)
     val updateState: StateFlow<UpdateState> = _updateState.asStateFlow()
+    private val updateScope = CoroutineScope(Dispatchers.Main + SupervisorJob())
+    private var activeDownloadJob: Job? = null
+
+    fun startBackgroundDownload(
+        context: Context,
+        updateInfo: AppUpdateInfo,
+        onComplete: (File?) -> Unit = {}
+    ) {
+        if (activeDownloadJob?.isActive == true) return
+        activeDownloadJob = updateScope.launch {
+            val file = downloadUpdate(context.applicationContext, updateInfo)
+            onComplete(file)
+        }
+    }
 
     private val downloadClient = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
@@ -104,23 +122,25 @@ object UpdateManager {
             if (apkFile.exists()) apkFile.delete()
 
             var downloadedBytes = 0L
-            val inputStream: InputStream = body.byteStream()
-            val outputStream = FileOutputStream(apkFile)
-
-            val buffer = ByteArray(64 * 1024)
-            var read: Int
-
-            while (inputStream.read(buffer).also { read = it } != -1) {
-                outputStream.write(buffer, 0, read)
-                downloadedBytes += read
-                val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                _updateState.value = UpdateState.Downloading(progress, downloadedBytes, totalBytes)
+            response.use { resp ->
+                val respBody = resp.body ?: run {
+                    _updateState.value = UpdateState.Error("Empty download response from server")
+                    return@withContext null
+                }
+                respBody.byteStream().use { inputStream ->
+                    FileOutputStream(apkFile).use { outputStream ->
+                        val buffer = ByteArray(64 * 1024)
+                        var read: Int
+                        while (inputStream.read(buffer).also { read = it } != -1) {
+                            outputStream.write(buffer, 0, read)
+                            downloadedBytes += read
+                            val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                            _updateState.value = UpdateState.Downloading(progress, downloadedBytes, totalBytes)
+                        }
+                        outputStream.flush()
+                    }
+                }
             }
-
-            outputStream.flush()
-            outputStream.close()
-            inputStream.close()
-            response.close()
 
             // Also mirror a copy in public Downloads directory so user always has the APK
             try {

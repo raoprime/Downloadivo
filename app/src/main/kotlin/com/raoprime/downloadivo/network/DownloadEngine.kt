@@ -32,11 +32,16 @@ data class StreamTransferMetrics(
 
 object DownloadEngine {
 
+    const val DEFAULT_CLOUD_URL = "https://downloadivo.onrender.com"
+
     // Default Edge Cloud Endpoint (Can be overridden in Settings)
-    var activeBaseUrl: String = "https://downloadivo.onrender.com"
+    var activeBaseUrl: String = DEFAULT_CLOUD_URL
 
     // High-Speed Direct Tunnel Endpoint
-    var directStreamBaseUrl: String = "https://downloadivo.onrender.com"
+    var directStreamBaseUrl: String = DEFAULT_CLOUD_URL
+
+    // Tracks whether user explicitly saved a custom LAN/server URL in Settings
+    var isCustomBaseUrl: Boolean = false
 
     // Cloud Turbo Acceleration Preference (Persisted in SharedPreferences)
     var isCloudTurboEnabled: Boolean = true
@@ -79,9 +84,9 @@ object DownloadEngine {
     }
 
     private val apiClient = OkHttpClient.Builder()
-        .connectTimeout(12, TimeUnit.SECONDS)
-        .readTimeout(25, TimeUnit.SECONDS)
-        .writeTimeout(12, TimeUnit.SECONDS)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
         .retryOnConnectionFailure(true)
         .build()
 
@@ -124,13 +129,12 @@ object DownloadEngine {
         val list = mutableListOf<String>()
         if (directStreamBaseUrl.isNotBlank()) list.add(directStreamBaseUrl.trim().trimEnd('/'))
         if (activeBaseUrl.isNotBlank()) list.add(activeBaseUrl.trim().trimEnd('/'))
-        list.add("https://budgets-rate-thereby-custom.trycloudflare.com")
-        list.add("https://downloadivo.onrender.com")
-        list.add("https://downloadivo.vercel.app")
+        list.add(DEFAULT_CLOUD_URL)
         return list.filter { it.startsWith("http") }.distinct()
     }
 
     suspend fun syncLatestTunnelUrl(): Unit = withContext(Dispatchers.IO) {
+        if (isCustomBaseUrl) return@withContext
         try {
             val req = Request.Builder()
                 .url("https://raw.githubusercontent.com/raoprime/Downloadivo/main/tunnel_url.txt")
@@ -209,12 +213,19 @@ object DownloadEngine {
 
                 var responseBody: String? = null
                 var responseCode = 0
+                var errorBodyMsg: String? = null
 
                 try {
                     apiClient.newCall(getReq).execute().use { resp ->
                         responseCode = resp.code
+                        val rawB = resp.body?.string()
                         if (resp.isSuccessful) {
-                            responseBody = resp.body?.string()
+                            responseBody = rawB
+                        } else if (!rawB.isNullOrBlank()) {
+                            errorBodyMsg = try {
+                                val ej = JSONObject(rawB)
+                                ej.optString("detail").ifBlank { ej.optString("error") }.ifBlank { null }
+                            } catch (_: Exception) { null }
                         }
                     }
                 } catch (_: Exception) {
@@ -228,7 +239,7 @@ object DownloadEngine {
                     val requestBody = jsonBody.toRequestBody(mediaType)
                     val postReq = Request.Builder()
                         .url("$candidate/info")
-                        .header("User-Agent", "Downloadivo-Android/5.0")
+                        .header("User-Agent", "Downloadivo-Android/6.0.4")
                         .header("Content-Type", "application/json")
                         .header("Accept", "application/json")
                         .post(requestBody)
@@ -237,8 +248,14 @@ object DownloadEngine {
                     try {
                         apiClient.newCall(postReq).execute().use { resp ->
                             responseCode = resp.code
+                            val rawB = resp.body?.string()
                             if (resp.isSuccessful) {
-                                responseBody = resp.body?.string()
+                                responseBody = rawB
+                            } else if (!rawB.isNullOrBlank()) {
+                                errorBodyMsg = try {
+                                    val ej = JSONObject(rawB)
+                                    ej.optString("detail").ifBlank { ej.optString("error") }.ifBlank { errorBodyMsg }
+                                } catch (_: Exception) { errorBodyMsg }
                             }
                         }
                     } catch (_: Exception) {
@@ -249,35 +266,44 @@ object DownloadEngine {
                 if (!responseBody.isNullOrBlank()) {
                     val json = JSONObject(responseBody!!)
 
-                    // Auto-discover active high-speed streaming tunnel
+                    // Auto-discover active high-speed streaming tunnel unless user locked a custom URL
                     val tunnelUrl = json.optString("tunnel_url").ifBlank { json.optString("public_url") }
-                    if (tunnelUrl.isNotBlank() && (tunnelUrl.startsWith("http://") || tunnelUrl.startsWith("https://"))) {
-                        directStreamBaseUrl = tunnelUrl.trim().trimEnd('/')
+                    if (!isCustomBaseUrl) {
+                        if (tunnelUrl.isNotBlank() && (tunnelUrl.startsWith("http://") || tunnelUrl.startsWith("https://"))) {
+                            directStreamBaseUrl = tunnelUrl.trim().trimEnd('/')
+                        } else {
+                            directStreamBaseUrl = candidate
+                        }
+                        activeBaseUrl = candidate
                     } else {
                         directStreamBaseUrl = candidate
                     }
-                    activeBaseUrl = candidate
 
             val title = json.optString("title", "Media Stream")
             val author = json.optString("uploader", json.optString("author", "Web Creator"))
             val duration = formatMediaDuration(json.optString("duration", ""))
             val thumbnail = json.optString("thumbnail", "")
             val extractor = json.optString("extractor", "Web Stream")
+            val mediaKind = json.optString("media_kind", "")
             val isYoutube = json.optBoolean("is_youtube", false)
+            val isAudioOnly = json.optBoolean("is_audio", false) || mediaKind == "audio"
             val is4k = json.optBoolean("is_4k", false)
             val is8k = json.optBoolean("is_8k", false)
 
-            // Parse available resolutions dynamically
+            // Parse available video resolutions safely (avoid turning "320kbps MP3" or "3 Photos" into video heights)
             val resolutions = mutableListOf<Int>()
             val resArr = json.optJSONArray("resolutions")
-            if (resArr != null) {
+            if (resArr != null && !isAudioOnly && mediaKind != "channel" && mediaKind != "image") {
                 for (i in 0 until resArr.length()) {
                     val item = resArr.opt(i)
                     when (item) {
-                        is Int -> resolutions.add(item)
+                        is Int -> if (item >= 144) resolutions.add(item)
                         is String -> {
-                            val num = Regex("\\d+").find(item)?.value?.toIntOrNull()
-                            if (num != null) resolutions.add(num)
+                            val sLow = item.lowercase()
+                            if (!sLow.contains("kbps") && !sLow.contains("mp3") && !sLow.contains("m4a") && !sLow.contains("photo") && !sLow.contains("banner") && !sLow.contains("avatar") && !sLow.contains("zip")) {
+                                val num = Regex("\\d+").find(sLow)?.value?.toIntOrNull()
+                                if (num != null && num >= 144) resolutions.add(num)
+                            }
                         }
                     }
                 }
@@ -307,14 +333,24 @@ object DownloadEngine {
             // Build comprehensive format matrix with exact or estimated file sizes
             val formats = mutableListOf<FormatOption>()
             val maxRes = if (resolutions.isNotEmpty()) (resolutions.maxOrNull() ?: 1080) else 1080
-            val bestSize = (sizeMap["best"] ?: sizeMap[maxRes.toString()] ?: sizeMap["${maxRes}p"] ?: sizeMap["1080p"] ?: "").ifBlank {
-                com.raoprime.downloadivo.model.estimateFormatSize(maxRes, false, "best", duration)
-            }
-            val bestBytes = bytesMap["best"] ?: bytesMap[maxRes.toString()] ?: bytesMap["${maxRes}p"] ?: 0L
-            formats.add(FormatOption("best", "Best Video (${maxRes}p Max)", "mp4", false, bestSize, maxRes, bestSize, bestBytes))
+            if (!isAudioOnly) {
+                val bestSize = (sizeMap["best"] ?: sizeMap[maxRes.toString()] ?: sizeMap["${maxRes}p"] ?: sizeMap["1080p"] ?: "").ifBlank {
+                    com.raoprime.downloadivo.model.estimateFormatSize(maxRes, false, "best", duration)
+                }
+                val bestBytes = bytesMap["best"] ?: bytesMap[maxRes.toString()] ?: bytesMap["${maxRes}p"] ?: 0L
+                formats.add(FormatOption("best", "Best Video (${maxRes}p Max)", "mp4", false, bestSize, maxRes, bestSize, bestBytes))
 
-            // 4K UHD (2160p) - Only if video actually supports 4K!
-            if (maxRes >= 2160 || is4k) {
+                // 8K UHD (4320p) - Only if video actually supports 8K!
+                if (maxRes >= 4320 || is8k) {
+                    val sz8k = (sizeMap["8k"] ?: sizeMap["4320"] ?: sizeMap["4320p"] ?: "").ifBlank {
+                        com.raoprime.downloadivo.model.estimateFormatSize(4320, false, "8k", duration)
+                    }
+                    val b8k = bytesMap["8k"] ?: bytesMap["4320"] ?: bytesMap["4320p"] ?: 0L
+                    formats.add(FormatOption("8k", "8K UHD (4320p)", "mp4", false, sz8k, 4320, sz8k, b8k))
+                }
+
+                // 4K UHD (2160p) - Only if video actually supports 4K!
+                if (maxRes >= 2160 || is4k) {
                 val sz4k = (sizeMap["4k"] ?: sizeMap["2160"] ?: sizeMap["2160p"] ?: "").ifBlank {
                     com.raoprime.downloadivo.model.estimateFormatSize(2160, false, "4k", duration)
                 }
@@ -378,6 +414,7 @@ object DownloadEngine {
             }
             val b144 = bytesMap["144p"] ?: bytesMap["144"] ?: 0L
             formats.add(FormatOption("144p", "144p Data Saver", "mp4", false, sz144, 144, sz144, b144))
+            } // end video resolutions when not audio-only
 
             // ── Comprehensive Audio Formats ──
             // 320kbps MP3 (Ultra Quality)
@@ -469,7 +506,7 @@ object DownloadEngine {
 
                     return@withContext Result.success(info)
                 } else {
-                    lastErrorMsg = "Server $candidate returned HTTP $responseCode"
+                    lastErrorMsg = errorBodyMsg ?: "Server $candidate returned HTTP $responseCode"
                 }
             } catch (e: Exception) {
                 lastErrorMsg = e.message ?: "Connection failure with $candidate"
@@ -541,21 +578,29 @@ object DownloadEngine {
 
         destinationFile.parentFile?.mkdirs()
 
-        val cleanUrl = normalizeMediaUrl(targetUrl)
-        val isDirectHttp = cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")
-        val isDirectEndpoint = isDirectHttp && (
-            cleanUrl.contains("/test/") ||
-            cleanUrl.endsWith(".apk") ||
-            cleanUrl.contains(".mp4") ||
-            cleanUrl.contains(".mp3") ||
-            cleanUrl.contains("/downloadivo.apk") ||
-            cleanUrl.contains("/stream")
-        )
-
         val bases = (listOfNotNull(
             directStreamBaseUrl.takeIf { it.isNotBlank() },
             activeBaseUrl
         ) + getCandidateBaseUrls()).filter { it.startsWith("http") }.distinct()
+
+        val cleanUrl = normalizeMediaUrl(targetUrl)
+        val parsedUri = try { android.net.Uri.parse(cleanUrl) } catch (_: Exception) { null }
+        val urlPath = parsedUri?.path?.lowercase() ?: ""
+        val isOwnBackendUrl = bases.any { cleanUrl.startsWith(it, ignoreCase = true) }
+        val isDirectHttp = cleanUrl.startsWith("http://") || cleanUrl.startsWith("https://")
+        val isDirectEndpoint = isDirectHttp && (
+            urlPath.endsWith(".apk") ||
+            urlPath.endsWith(".mp4") ||
+            urlPath.endsWith(".mp3") ||
+            urlPath.endsWith(".m4a") ||
+            urlPath.endsWith(".wav") ||
+            (isOwnBackendUrl && (
+                urlPath.contains("/test/") ||
+                urlPath.contains("/downloadivo.apk") ||
+                urlPath.startsWith("/stream") ||
+                urlPath.startsWith("/file/")
+            ))
+        )
 
         val encodedUrl = URLEncoder.encode(cleanUrl, "UTF-8")
         val encodedFmt = URLEncoder.encode(format.trim(), "UTF-8")
@@ -656,12 +701,21 @@ object DownloadEngine {
                     raf.seek(0L)
                 }
 
-                // Determine total expected length
-                val parsedTotal = contentRange?.let { parseContentRangeTotal(it) }
-                    ?: response.header("X-Expected-Total-Bytes")?.toLongOrNull()
+                // Authoritative byte length (only check Premature EOF against true Content-Length / Content-Range, NOT estimates!)
+                val authoritativeTotal = contentRange?.let { parseContentRangeTotal(it) }
                     ?: response.header("X-Total-Content-Length")?.toLongOrNull()
-                    ?: if (is206) (offsetToRequest + body.contentLength()) else body.contentLength()
-                val totalLength = if (parsedTotal > 0L) parsedTotal else (if (expectedTotalBytes > 0L) expectedTotalBytes else -1L)
+                    ?: run {
+                        val cl = body.contentLength()
+                        if (cl > 0L) { if (is206) offsetToRequest + cl else cl } else -1L
+                    }
+                val estimatedHeaderTotal = response.header("X-Estimated-Total-Bytes")?.toLongOrNull()
+                    ?: response.header("X-Expected-Total-Bytes")?.toLongOrNull()
+                    ?: expectedTotalBytes
+                val totalLength = when {
+                    authoritativeTotal > 0L -> authoritativeTotal
+                    estimatedHeaderTotal > 0L -> estimatedHeaderTotal
+                    else -> -1L
+                }
 
                 val inputStream = body.byteStream()
                 val buffer = ByteArray(64 * 1024)
@@ -730,8 +784,8 @@ object DownloadEngine {
                 response = null
 
                 val finalLength = destinationFile.length()
-                if (totalLength > 0L && finalLength < totalLength) {
-                    throw IOException("Premature EOF: received $finalLength of $totalLength bytes")
+                if (authoritativeTotal > 0L && finalLength < authoritativeTotal) {
+                    throw IOException("Premature EOF: received $finalLength of $authoritativeTotal bytes")
                 }
 
                 if (finalLength > 0L) {
