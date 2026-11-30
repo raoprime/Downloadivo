@@ -517,7 +517,7 @@ def _cleanup_old_files_daemon():
                 try:
                     req = urllib.request.Request(
                         "https://downloadivo.onrender.com/health",
-                        headers={"User-Agent": "Downloadivo-KeepAlive/6.0.4"}
+                        headers={"User-Agent": "Downloadivo-KeepAlive/6.0.5"}
                     )
                     with urllib.request.urlopen(req, timeout=10):
                         pass
@@ -571,7 +571,7 @@ def _cleanup_old_files_daemon():
 _cleaner_thread = threading.Thread(target=_cleanup_old_files_daemon, daemon=True, name="storage_cleaner")
 _cleaner_thread.start()
 
-app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.4")
+app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.5")
 
 app.add_middleware(
     CORSMiddleware,
@@ -2485,7 +2485,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Downloadivo",
-        "version": "6.0.4",
+        "version": "6.0.5",
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -2557,18 +2557,18 @@ def test_no_resume_file(request: Request):
 @app.api_route("/api/version", methods=["GET", "HEAD"])
 def get_app_version():
     tunnel_url = _get_public_tunnel_url()
-    apk_url = f"{tunnel_url}/Downloadivo_v6.0.4.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.4.apk"
+    apk_url = f"{tunnel_url}/Downloadivo_v6.0.5.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.5.apk"
     return {
-        "version_code": 604,
-        "version_name": "6.0.4",
+        "version_code": 605,
+        "version_name": "6.0.5",
         "min_version_code": 10,
         "apk_url": apk_url,
         "changelog": (
-            "- Downloadivo v6.0.4 Full Ecosystem & Download Reliability Upgrade\n"
-            "- Fix False Premature EOF & Chunked Stream Resumption across all resolutions\n"
-            "- Instagram Carousels/Photos, YT Community Posts & Spotify Cover Embedding\n"
-            "- Library FileProvider Sharing/Deletion & Android 14+ Media Notification Controls\n"
-            "- Player Polish: Speed sync, seek preservation, battery guard & QuickShare safety"
+            "- Sleek Obsidian Glass Bottom Bar with animated active indicators & labels\n"
+            "- Upgraded Home Studio with capability badge, focus-glow box & platform chips\n"
+            "- Cinematic 16:9 shimmer skeleton loader & thumbnail vignette depth\n"
+            "- Smart Residential Tunnel auto-failover to eliminate YouTube bot verification\n"
+            "- Automatic post-update What's New dialog showing every release change"
         ),
         "force_update": False,
         "release_date": "2026-11-30",
@@ -2660,6 +2660,8 @@ def _serve_file_with_range(
     return StreamingResponse(iter_file_slice(), status_code=status_code, media_type=media_type, headers=headers)
 
 
+@app.api_route("/Downloadivo_v6.0.5.apk", methods=["GET", "HEAD"])
+@app.api_route("/downloadivo-v6.0.5.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.4.apk", methods=["GET", "HEAD"])
 @app.api_route("/downloadivo-v6.0.4.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.3.apk", methods=["GET", "HEAD"])
@@ -2684,6 +2686,8 @@ def _serve_file_with_range(
 @app.api_route("/downloadivo-v5.0.0.apk", methods=["GET", "HEAD"])
 def download_app_apk(request: Request):
     apk_paths = [
+        Path(__file__).parent / "Downloadivo_v6.0.5.apk",
+        ASSETS_DIR / "Downloadivo_v6.0.5.apk",
         Path(__file__).parent / "Downloadivo_v6.0.4.apk",
         ASSETS_DIR / "Downloadivo_v6.0.4.apk",
         Path(__file__).parent / "Downloadivo_v6.0.3.apk",
@@ -2694,7 +2698,7 @@ def download_app_apk(request: Request):
         if p.exists() and p.stat().st_size > 1_000_000:
             return _serve_file_with_range(
                 p,
-                "Downloadivo_v6.0.4.apk",
+                "Downloadivo_v6.0.5.apk",
                 "application/vnd.android.package-archive",
                 request,
                 extra_headers={
