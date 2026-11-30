@@ -11,8 +11,8 @@ android {
     applicationId = "com.raoprime.downloadivo"
     minSdk = 26
     targetSdk = 36
-    versionCode = 604
-    versionName = "6.0.4"
+    versionCode = 605
+    versionName = "6.0.5"
   }
 
   buildTypes {

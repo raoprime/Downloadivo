@@ -101,6 +101,7 @@ import com.raoprime.downloadivo.network.UpdateManager
 import com.raoprime.downloadivo.network.UpdateState
 import com.raoprime.downloadivo.service.DownloadService
 import com.raoprime.downloadivo.ui.dialog.UpdateDialog
+import com.raoprime.downloadivo.ui.dialog.WhatsNewDialog
 import com.raoprime.downloadivo.ui.player.BuiltInPlayerSheet
 import com.raoprime.downloadivo.ui.player.YouTubeFloatingMiniplayer
 import com.raoprime.downloadivo.ui.theme.*
@@ -166,11 +167,13 @@ fun DownloadivoScreen(
     var errorMessage by remember { mutableStateOf<String?>(null) }
     var isCustomizeExpanded by remember { mutableStateOf(false) }
 
-    // In-App Update System State
+    // In-App Update System & Post-Update What's New State
     var activeUpdateInfo by remember { mutableStateOf<AppUpdateInfo?>(null) }
     var showUpdateDialog by remember { mutableStateOf(false) }
+    var showWhatsNewDialog by remember { mutableStateOf(false) }
+    var whatsNewNotes by remember { mutableStateOf("") }
 
-    // Restore custom backend endpoint & trigger in-app update check on startup
+    // Restore custom backend endpoint, show post-update What's New, & trigger update check on startup
     LaunchedEffect(Unit) {
         val prefs = context.getSharedPreferences("downloadivo_prefs", Context.MODE_PRIVATE)
         val savedCustomUrl = prefs.getString("custom_backend_url", "")?.trim()?.trimEnd('/') ?: ""
@@ -183,6 +186,20 @@ fun DownloadivoScreen(
         launch {
             DownloadEngine.syncLatestTunnelUrl(force = false)
         }
+
+        val lastSeenVersion = prefs.getInt("last_seen_version_code", 0)
+        if (lastSeenVersion < BuildConfig.VERSION_CODE) {
+            val savedNotes = prefs.getString("pending_update_changelog_${BuildConfig.VERSION_CODE}", "")?.trim().orEmpty()
+            whatsNewNotes = savedNotes.ifBlank {
+                "- Sleek Obsidian Glass Bottom Bar with animated active indicators & labels\n" +
+                    "- Upgraded Home Studio with capability badge, focus-glow box & platform chips\n" +
+                    "- Cinematic 16:9 shimmer skeleton loader & thumbnail vignette depth\n" +
+                    "- Smart Residential Tunnel auto-failover for YouTube downloads\n" +
+                    "- Automatic post-update What's New changelog screen"
+            }
+            showWhatsNewDialog = true
+        }
+
         delay(1200) // Brief grace period for update dialog presentation
         val update = UpdateManager.checkForUpdates(BuildConfig.VERSION_CODE)
         if (update != null) {
@@ -1155,6 +1172,19 @@ fun DownloadivoScreen(
             UpdateDialog(
                 updateInfo = activeUpdateInfo!!,
                 onDismiss = { showUpdateDialog = false }
+            )
+        } else if (showWhatsNewDialog && whatsNewNotes.isNotBlank()) {
+            WhatsNewDialog(
+                versionName = BuildConfig.VERSION_NAME,
+                releaseNotes = whatsNewNotes,
+                onDismiss = {
+                    showWhatsNewDialog = false
+                    context.getSharedPreferences("downloadivo_prefs", Context.MODE_PRIVATE)
+                        .edit()
+                        .putInt("last_seen_version_code", BuildConfig.VERSION_CODE)
+                        .remove("pending_update_changelog_${BuildConfig.VERSION_CODE}")
+                        .apply()
+                }
             )
         }
     }

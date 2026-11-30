@@ -51,6 +51,14 @@ object UpdateManager {
         onComplete: (File?) -> Unit = {}
     ) {
         if (activeDownloadJob?.isActive == true) return
+        try {
+            val prefs = context.applicationContext.getSharedPreferences("downloadivo_prefs", Context.MODE_PRIVATE)
+            if (updateInfo.changelog.isNotBlank()) {
+                prefs.edit()
+                    .putString("pending_update_changelog_${updateInfo.versionCode}", updateInfo.changelog)
+                    .apply()
+            }
+        } catch (_: Exception) {}
         activeDownloadJob = updateScope.launch {
             val file = downloadUpdate(context.applicationContext, updateInfo)
             onComplete(file)
