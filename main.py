@@ -517,7 +517,7 @@ def _cleanup_old_files_daemon():
                 try:
                     req = urllib.request.Request(
                         "https://downloadivo.onrender.com/health",
-                        headers={"User-Agent": "Downloadivo-KeepAlive/6.0.8"}
+                        headers={"User-Agent": "Downloadivo-KeepAlive/6.0.9"}
                     )
                     with urllib.request.urlopen(req, timeout=10):
                         pass
@@ -571,7 +571,7 @@ def _cleanup_old_files_daemon():
 _cleaner_thread = threading.Thread(target=_cleanup_old_files_daemon, daemon=True, name="storage_cleaner")
 _cleaner_thread.start()
 
-app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.8")
+app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.9")
 
 app.add_middleware(
     CORSMiddleware,
@@ -2055,11 +2055,11 @@ def _make_format_opts(fmt: str, embed_thumb: bool = False) -> dict:
     if fmt_l in height_map:
         h = height_map[fmt_l]
         return {
-            "format": f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
+            "format": f"bestvideo[height<={h}]+bestaudio[ext=m4a]/bestvideo[height<={h}]+bestaudio/best[height<={h}]/best",
             "postprocessor_args": {"ffmpeg": ["-movflags", "+faststart"]},
         }
     return {
-        "format": "bestvideo+bestaudio/best",
+        "format": "bestvideo+bestaudio[ext=m4a]/bestvideo+bestaudio/best",
         "postprocessor_args": {"ffmpeg": ["-movflags", "+faststart"]},
     }
 
@@ -2132,30 +2132,44 @@ def _download_ytdlp(task_id: str, url: str, fmt: str, display_title_override: Op
         if d["status"] == "downloading":
             total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
             downloaded = d.get("downloaded_bytes", 0)
-            pct = int(downloaded / total * 100) if total else 0
+            track_pct = int(downloaded / total * 100) if total else 0
 
             raw_speed = d.get("speed")
             with _lock:
                 task_data = downloads.get(task_id, {})
                 if task_data.get("status") == "cancelled":
                     raise Exception("Download cancelled by user")
+                track_stage = task_data.get("_track_stage", 0)
+                if not is_audio_fmt:
+                    # Stage 0 (Video): 0..78%, Stage 1 (Audio): 78..95% — strictly monotonic!
+                    pct = int(track_pct * 0.78) if track_stage == 0 else (78 + int(track_pct * 0.17))
+                else:
+                    pct = track_pct
+                prev_high = task_data.get("_high_pct", 0)
+                pct = max(prev_high, min(95 if not is_audio_fmt else 99, pct))
+
                 prev_speed = task_data.get("_smoothed_speed")
                 if raw_speed and raw_speed > 0:
-                    smoothed_speed = float(raw_speed) if (prev_speed is None or prev_speed <= 0) else (0.28 * float(raw_speed) + 0.72 * prev_speed)
+                    smoothed_speed = float(raw_speed) if (prev_speed is None or prev_speed <= 0) else (0.24 * float(raw_speed) + 0.76 * prev_speed)
                 else:
                     smoothed_speed = prev_speed or 0.0
 
-                speed_str = _format_speed(smoothed_speed) if smoothed_speed > 0 else (d.get("_speed_str", "").strip() or "Streaming...")
+                speed_str = _format_speed(smoothed_speed) if smoothed_speed > 0 else (d.get("_speed_str", "").strip() or "Turbo Engine")
                 remaining = max(0, total - downloaded) if total else 0
                 eta_str = _format_eta(remaining / smoothed_speed) if (smoothed_speed > 0 and remaining > 0) else d.get("_eta_str", "").strip()
+                prev_total = task_data.get("total_bytes", 0) or 0
+                prev_dl = task_data.get("downloaded_bytes", 0) or 0
+                stable_total = max(prev_total, total)
+                stable_dl = max(prev_dl, downloaded) if track_stage == 0 else prev_dl + downloaded
 
                 downloads[task_id].update({
                     "status": "downloading",
                     "progress": pct,
-                    "downloaded_bytes": downloaded,
-                    "total_bytes": total,
-                    "downloaded_str": _format_size(downloaded),
-                    "total_str": _format_size(total) if total else "Unknown",
+                    "_high_pct": pct,
+                    "downloaded_bytes": stable_dl,
+                    "total_bytes": max(stable_total, stable_dl),
+                    "downloaded_str": _format_size(stable_dl),
+                    "total_str": _format_size(max(stable_total, stable_dl)) if max(stable_total, stable_dl) else "Unknown",
                     "_smoothed_speed": smoothed_speed,
                     "speed": speed_str,
                     "eta": eta_str,
@@ -2163,7 +2177,12 @@ def _download_ytdlp(task_id: str, url: str, fmt: str, display_title_override: Op
         elif d["status"] == "finished":
             with _lock:
                 if task_id in downloads:
-                    downloads[task_id]["status"] = "processing"
+                    stage = downloads[task_id].get("_track_stage", 0) + 1
+                    downloads[task_id]["_track_stage"] = stage
+                    high_p = max(downloads[task_id].get("_high_pct", 0), 78 if (stage == 1 and not is_audio_fmt) else 96)
+                    downloads[task_id]["_high_pct"] = high_p
+                    downloads[task_id]["progress"] = high_p
+                    downloads[task_id]["status"] = "processing" if (is_audio_fmt or stage >= 2) else "downloading"
                     downloads[task_id]["filename"] = Path(d["filename"]).name
 
     u_low = url.lower()
@@ -2492,7 +2511,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Downloadivo",
-        "version": "6.0.8",
+        "version": "6.0.9",
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -2564,17 +2583,17 @@ def test_no_resume_file(request: Request):
 @app.api_route("/api/version", methods=["GET", "HEAD"])
 def get_app_version():
     tunnel_url = _get_public_tunnel_url()
-    apk_url = f"{tunnel_url}/Downloadivo_v6.0.8.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.8.apk"
+    apk_url = f"{tunnel_url}/Downloadivo_v6.0.9.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.9.apk"
     return {
-        "version_code": 608,
-        "version_name": "6.0.8",
+        "version_code": 609,
+        "version_name": "6.0.9",
         "min_version_code": 10,
         "apk_url": apk_url,
         "changelog": (
-            "- 16x Multi-Connection Turbo Download Pipeline (fixes slow speeds & mid-stream stalls)\n"
-            "- Fixed Library thumbnails for downloaded videos using local VideoFrameDecoder\n"
-            "- Non-fragmented +faststart MP4 muxing for instant Android Gallery thumbnails\n"
-            "- Smooth 2-stage real byte progress from server fetch to device storage"
+            "- Strictly monotonic download progress (eliminates 60% -> 20% drops)\n"
+            "- Smooth EWMA speed & steady realistic ETA timer (no wild jumps)\n"
+            "- Fixed Library thumbnails to show exact cover art with smart video frame fallback\n"
+            "- Faster m4a + faststart MP4 server merge pipeline"
         ),
         "force_update": False,
         "release_date": "2026-11-30",
@@ -2666,6 +2685,8 @@ def _serve_file_with_range(
     return StreamingResponse(iter_file_slice(), status_code=status_code, media_type=media_type, headers=headers)
 
 
+@app.api_route("/Downloadivo_v6.0.9.apk", methods=["GET", "HEAD"])
+@app.api_route("/downloadivo-v6.0.9.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.8.apk", methods=["GET", "HEAD"])
 @app.api_route("/downloadivo-v6.0.8.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.7.apk", methods=["GET", "HEAD"])
@@ -2698,6 +2719,8 @@ def _serve_file_with_range(
 @app.api_route("/downloadivo-v5.0.0.apk", methods=["GET", "HEAD"])
 def download_app_apk(request: Request):
     apk_paths = [
+        Path(__file__).parent / "Downloadivo_v6.0.9.apk",
+        ASSETS_DIR / "Downloadivo_v6.0.9.apk",
         Path(__file__).parent / "Downloadivo_v6.0.8.apk",
         ASSETS_DIR / "Downloadivo_v6.0.8.apk",
         Path(__file__).parent / "Downloadivo_v6.0.7.apk",
@@ -2716,7 +2739,7 @@ def download_app_apk(request: Request):
         if p.exists() and p.stat().st_size > 1_000_000:
             return _serve_file_with_range(
                 p,
-                "Downloadivo_v6.0.8.apk",
+                "Downloadivo_v6.0.9.apk",
                 "application/vnd.android.package-archive",
                 request,
                 extra_headers={
