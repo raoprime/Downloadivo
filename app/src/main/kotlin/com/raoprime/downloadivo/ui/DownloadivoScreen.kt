@@ -88,6 +88,8 @@ import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import coil.request.ImageRequest
+import coil.request.videoFrameMillis
 import com.raoprime.downloadivo.R
 import com.raoprime.downloadivo.data.DownloadRepository
 import com.raoprime.downloadivo.model.DownloadStatus
@@ -190,10 +192,10 @@ fun DownloadivoScreen(
         if (lastSeenVersion < BuildConfig.VERSION_CODE) {
             val savedNotes = prefs.getString("pending_update_changelog_${BuildConfig.VERSION_CODE}", "")?.trim().orEmpty()
             whatsNewNotes = savedNotes.ifBlank {
-                "- 16x Multi-Connection Turbo Download Pipeline (fixes slow speeds & mid-stream stalls)\n" +
-                    "- Fixed Library thumbnails for downloaded videos using local VideoFrameDecoder\n" +
-                    "- Non-fragmented +faststart MP4 muxing for instant Android Gallery thumbnails\n" +
-                    "- Smooth 2-stage real byte progress from server fetch to device storage"
+                "- Strictly monotonic download progress (eliminates 60% -> 20% drops)\n" +
+                    "- Smooth EWMA speed & steady realistic ETA timer (no wild jumps)\n" +
+                    "- Fixed Library thumbnails to show exact cover art with smart video frame fallback\n" +
+                    "- Faster m4a + faststart MP4 server merge pipeline"
             }
             showWhatsNewDialog = true
         }
@@ -4554,7 +4556,7 @@ private fun LibraryTab(
                         filteredHistory.forEachIndexed { index, task ->
                             key(task.id) {
                                 var showItemMenu by remember { mutableStateOf(false) }
-                                var useRemoteFallback by remember(task.id) { mutableStateOf(false) }
+                                var useLocalFrameFallback by remember(task.id) { mutableStateOf(false) }
 
                                 val localMediaModel = remember(task.filePath, task.isAudio) {
                                     val fp = task.filePath?.trim().orEmpty()
@@ -4565,11 +4567,15 @@ private fun LibraryTab(
                                     }
                                 }
 
-                                val imageModel = remember(localMediaModel, task.thumbnail, useRemoteFallback) {
+                                val imageModel = remember(task.thumbnail, localMediaModel, useLocalFrameFallback) {
                                     when {
-                                        !useRemoteFallback && localMediaModel != null -> localMediaModel
-                                        task.thumbnail.isNotBlank() -> task.thumbnail
-                                        else -> localMediaModel
+                                        !useLocalFrameFallback && task.thumbnail.isNotBlank() -> task.thumbnail
+                                        localMediaModel != null -> ImageRequest.Builder(context)
+                                            .data(localMediaModel)
+                                            .videoFrameMillis(1500L)
+                                            .crossfade(true)
+                                            .build()
+                                        else -> null
                                     }
                                 }
 
@@ -4600,8 +4606,8 @@ private fun LibraryTab(
                                             modifier = Modifier.fillMaxSize(),
                                             contentScale = ContentScale.Crop,
                                             onError = {
-                                                if (!useRemoteFallback && task.thumbnail.isNotBlank()) {
-                                                    useRemoteFallback = true
+                                                if (!useLocalFrameFallback && localMediaModel != null) {
+                                                    useLocalFrameFallback = true
                                                 }
                                             }
                                         )

@@ -651,6 +651,24 @@ object DownloadEngine {
         val encodedFmt = URLEncoder.encode(format.trim(), "UTF-8")
         val fmtLower = format.trim().lowercase()
 
+        // Monotonic progress guard across entire 2-stage pipeline (never regresses 60% -> 20%)
+        var highestReportedPct = 0
+        var ewmaSpeedBps = 0.0
+        var lastServerCurBytes = 0L
+        var lastServerTotBytes = expectedTotalBytes
+
+        fun emitMonotonicProgress(rawPct: Int, spd: String, eta: String, cur: Long, tot: Long) {
+            val safePct = when {
+                rawPct < 0 && highestReportedPct == 0 -> -1
+                rawPct < 0 -> highestReportedPct
+                else -> {
+                    highestReportedPct = maxOf(highestReportedPct, rawPct.coerceIn(0, 100))
+                    highestReportedPct
+                }
+            }
+            onProgress(safePct, spd, eta, cur, tot)
+        }
+
         var turboFileUrl: String? = null
         var turboFailureMsg: String? = null
         val isTurboEligible = !isDirectEndpoint && isCloudTurboEnabled &&
@@ -666,6 +684,7 @@ object DownloadEngine {
                             val sj = JSONObject(sResp.body?.string() ?: "{}")
                             if (sj.optString("status") == "done") {
                                 turboFileUrl = "${cachedTask.first}/file/${cachedTask.second}"
+                                highestReportedPct = 55
                             }
                         }
                     }
@@ -705,7 +724,7 @@ object DownloadEngine {
                         if (taskId.isNullOrBlank()) continue
 
                         activeServerTasks[destinationFile.absolutePath] = base to taskId
-                        var pollStartMs = System.currentTimeMillis()
+                        val pollStartMs = System.currentTimeMillis()
                         while (true) {
                             if (isCancelled()) {
                                 try {
@@ -719,7 +738,7 @@ object DownloadEngine {
                             if (isPaused()) {
                                 return@withContext Result.failure(IOException("Download paused by user"))
                             }
-                            kotlinx.coroutines.delay(350)
+                            kotlinx.coroutines.delay(450)
                             if (System.currentTimeMillis() - pollStartMs > 15 * 60_000L) {
                                 turboFailureMsg = "Server processing timed out"
                                 activeServerTasks.remove(destinationFile.absolutePath)
@@ -734,7 +753,8 @@ object DownloadEngine {
                             when (val st = stJson.optString("status")) {
                                 "done" -> {
                                     turboFileUrl = "$base/file/$taskId"
-                                    onProgress(55, "Ready", "", 0L, expectedTotalBytes)
+                                    highestReportedPct = maxOf(highestReportedPct, 55)
+                                    emitMonotonicProgress(55, "Transferring to device", "", lastServerCurBytes, lastServerTotBytes)
                                     break
                                 }
                                 "error" -> {
@@ -758,14 +778,18 @@ object DownloadEngine {
                                 }
                                 else -> {
                                     val rawPct = stJson.optInt("progress", 0).coerceIn(0, 100)
-                                    val mappedPct = if (st == "processing") 55 else ((rawPct * 55) / 100).coerceIn(1, 54)
+                                    val mappedPct = when {
+                                        st == "resolving" || st == "queued" -> -1
+                                        st == "processing" -> 54
+                                        else -> ((rawPct * 52) / 100).coerceIn(1, 52)
+                                    }
                                     val spd = stJson.optString("speed", "").let { if (it == "Queued" || it.isBlank()) "Turbo Engine" else it }
                                     val etaS = stJson.optString("eta", "")
                                     val dlB = stJson.optLong("downloaded_bytes", 0L)
                                     val totB = stJson.optLong("total_bytes", 0L)
-                                    val mappedTotal = if (totB > 0L) totB else expectedTotalBytes
-                                    val mappedCur = if (dlB > 0L && totB > 0L && dlB <= totB) ((dlB * 55L) / 100L) else 0L
-                                    onProgress(mappedPct, spd, etaS, mappedCur, mappedTotal)
+                                    if (totB > lastServerTotBytes) lastServerTotBytes = totB
+                                    if (dlB > 0L) lastServerCurBytes = maxOf(lastServerCurBytes, ((dlB * 55L) / 100L).coerceAtMost(lastServerTotBytes.coerceAtLeast(dlB)))
+                                    emitMonotonicProgress(mappedPct, spd, etaS, lastServerCurBytes, lastServerTotBytes)
                                 }
                             }
                         }
@@ -918,7 +942,8 @@ object DownloadEngine {
                 val buffer = ByteArray(64 * 1024)
                 var bytesRead: Int
                 var bytesThisSession = 0L
-                var lastTime = System.currentTimeMillis()
+                val transferStartMs = System.currentTimeMillis()
+                var lastTime = transferStartMs
                 var bytesSinceLastTime = 0L
                 var hasEmittedFirstByte = false
 
@@ -935,7 +960,7 @@ object DownloadEngine {
                     val rawPct = if (effectiveInitialTotal > 0L) {
                         ((currentFileLength * 100) / effectiveInitialTotal).toInt().coerceIn(1, 99)
                     } else -1
-                    onProgress(mapPct(rawPct), "", "", currentFileLength, effectiveInitialTotal)
+                    emitMonotonicProgress(mapPct(rawPct), "", "", currentFileLength, effectiveInitialTotal)
                 }
 
                 while (inputStream.read(buffer).also { bytesRead = it } != -1) {
@@ -957,14 +982,16 @@ object DownloadEngine {
 
                     val now = System.currentTimeMillis()
                     val timeDiff = now - lastTime
-                    if (!hasEmittedFirstByte || timeDiff >= 220) {
+                    if (!hasEmittedFirstByte || timeDiff >= 500) {
                         hasEmittedFirstByte = true
                         val currentLen = destinationFile.length()
-                        val elapsedMs = maxOf(timeDiff, 50L)
-                        val speedBytesPerSec = (bytesSinceLastTime * 1000.0) / elapsedMs
-                        val speedStr = if (bytesSinceLastTime > 0L && timeDiff >= 150) formatSpeed(speedBytesPerSec) else ""
+                        val elapsedMs = maxOf(timeDiff, 100L)
+                        val instantBps = (bytesSinceLastTime * 1000.0) / elapsedMs
+                        if (instantBps > 0.0 && timeDiff >= 300) {
+                            ewmaSpeedBps = if (ewmaSpeedBps <= 0.0) instantBps else (0.22 * instantBps + 0.78 * ewmaSpeedBps)
+                        }
+                        val speedStr = if (ewmaSpeedBps > 512.0) formatSpeed(ewmaSpeedBps) else ""
 
-                        // Expand dynamic estimate cleanly instead of dropping back to -1% ("transferred")
                         val dynamicTotal = when {
                             authoritativeTotal > 0L -> authoritativeTotal
                             totalLength > 0L && currentLen <= totalLength -> totalLength
@@ -976,14 +1003,15 @@ object DownloadEngine {
                         } else {
                             -1
                         }
-                        val etaStr = if (dynamicTotal > 0L && currentLen < dynamicTotal && speedBytesPerSec > 1024) {
+                        val stableWindow = (now - transferStartMs) >= 1200L
+                        val etaStr = if (stableWindow && dynamicTotal > 0L && currentLen < dynamicTotal && ewmaSpeedBps > 4096.0) {
                             val remainingBytes = dynamicTotal - currentLen
-                            val secondsLeft = (remainingBytes / speedBytesPerSec).toLong()
+                            val secondsLeft = (remainingBytes / ewmaSpeedBps).toLong().coerceIn(1L, 86400L)
                             formatEta(secondsLeft)
                         } else {
                             ""
                         }
-                        onProgress(mapPct(rawPct), speedStr, etaStr, currentLen, dynamicTotal)
+                        emitMonotonicProgress(mapPct(rawPct), speedStr, etaStr, currentLen, dynamicTotal)
                         lastTime = now
                         bytesSinceLastTime = 0L
                     }
@@ -1002,7 +1030,7 @@ object DownloadEngine {
 
                 if (finalLength > 0L) {
                     activeServerTasks.remove(destinationFile.absolutePath)
-                    onProgress(100, "Done", "0s", finalLength, finalLength)
+                    emitMonotonicProgress(100, "Done", "0s", finalLength, finalLength)
                     onTransferMetrics?.invoke(
                         StreamTransferMetrics(
                             initialSavedBytes = initialSavedBytes,
