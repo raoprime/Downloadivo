@@ -46,6 +46,17 @@ object DownloadEngine {
     // Cloud Turbo Acceleration Preference (Persisted in SharedPreferences)
     var isCloudTurboEnabled: Boolean = true
 
+    @Volatile
+    private var lastTunnelSyncAtMs: Long = 0L
+
+    fun getActiveModeLabel(): String {
+        return when {
+            isCustomBaseUrl -> "Custom Server (${activeBaseUrl.removePrefix("https://").removePrefix("http://")})"
+            activeBaseUrl.contains("trycloudflare.com", ignoreCase = true) -> "Home Residential Tunnel (YouTube HD Ready)"
+            else -> "Render Cloud Server (Fallback Mode)"
+        }
+    }
+
     suspend fun testEndpoint(targetUrl: String): Result<String> = withContext(Dispatchers.IO) {
         try {
             val clean = targetUrl.trim().trimEnd('/')
@@ -133,8 +144,13 @@ object DownloadEngine {
         return list.filter { it.startsWith("http") }.distinct()
     }
 
-    suspend fun syncLatestTunnelUrl(): Unit = withContext(Dispatchers.IO) {
-        if (isCustomBaseUrl) return@withContext
+    suspend fun syncLatestTunnelUrl(force: Boolean = false): String? = withContext(Dispatchers.IO) {
+        if (isCustomBaseUrl) return@withContext null
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastTunnelSyncAtMs) < 20_000L && activeBaseUrl != DEFAULT_CLOUD_URL) {
+            return@withContext activeBaseUrl
+        }
+        lastTunnelSyncAtMs = now
         try {
             val req = Request.Builder()
                 .url("https://raw.githubusercontent.com/raoprime/Downloadivo/main/tunnel_url.txt")
@@ -143,25 +159,28 @@ object DownloadEngine {
                 .build()
             val resp = apiClient.newCall(req).execute()
             if (resp.isSuccessful) {
-                val url = resp.body?.string()?.trim()
+                val url = resp.body?.string()?.trim()?.trimEnd('/')
                 resp.close()
                 if (!url.isNullOrBlank() && url.startsWith("https://")) {
                     try {
                         val healthReq = Request.Builder().url("$url/health").get().build()
                         val healthResp = apiClient.newCall(healthReq).execute()
-                        if (healthResp.isSuccessful) {
+                        val ok = healthResp.isSuccessful
+                        healthResp.close()
+                        if (ok) {
                             activeBaseUrl = url
                             directStreamBaseUrl = url
+                            return@withContext url
                         }
-                        healthResp.close()
                     } catch (_: Exception) {
-                        // Stale tunnel rejected; keep fallback
+                        // Stale tunnel rejected; fall back cleanly to cloud if tunnel died
                     }
                 }
             } else {
                 resp.close()
             }
         } catch (_: Exception) {}
+        null
     }
 
     fun isSupportedMediaUrl(rawUrl: String): Boolean {
@@ -198,10 +217,17 @@ object DownloadEngine {
             return@withContext Result.failure(Exception("Unsupported media link. Please paste a valid link from YouTube, Instagram, Facebook, TikTok, Twitter/X, Spotify, Reddit, Pinterest, etc."))
         }
 
-        val candidates = getCandidateBaseUrls()
-        var lastErrorMsg = "Unable to connect to download servers"
+        if (!isCustomBaseUrl && (activeBaseUrl == DEFAULT_CLOUD_URL || directStreamBaseUrl == DEFAULT_CLOUD_URL)) {
+            syncLatestTunnelUrl(force = false)
+        }
 
-        for (candidate in candidates) {
+        val candidates = getCandidateBaseUrls().toMutableList()
+        var lastErrorMsg = "Unable to connect to download servers"
+        var triedForcedTunnelRefresh = false
+        var idx = 0
+
+        while (idx < candidates.size) {
+            val candidate = candidates[idx++]
             try {
                 val encoded = URLEncoder.encode(cleanUrl, "UTF-8")
                 val getReq = Request.Builder()
@@ -507,6 +533,15 @@ object DownloadEngine {
                     return@withContext Result.success(info)
                 } else {
                     lastErrorMsg = errorBodyMsg ?: "Server $candidate returned HTTP $responseCode"
+                    if (!triedForcedTunnelRefresh && !isCustomBaseUrl &&
+                        lastErrorMsg.contains("bot verification", ignoreCase = true)
+                    ) {
+                        triedForcedTunnelRefresh = true
+                        val refreshed = syncLatestTunnelUrl(force = true)
+                        if (!refreshed.isNullOrBlank() && refreshed !in candidates) {
+                            candidates.add(refreshed)
+                        }
+                    }
                 }
             } catch (e: Exception) {
                 lastErrorMsg = e.message ?: "Connection failure with $candidate"
