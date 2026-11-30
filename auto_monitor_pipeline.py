@@ -23,8 +23,61 @@ PORT = 8899
 LOCAL_HEALTH = f"http://127.0.0.1:{PORT}/health"
 LOCAL_VERSION = f"http://127.0.0.1:{PORT}/version"
 _tunnel_file = BACKEND_DIR / "tunnel_url.txt"
-PUBLIC_TUNNEL = (_tunnel_file.read_text("utf-8").strip() if _tunnel_file.exists() else "") or "https://downloadivo.onrender.com"
+def _get_public_tunnel() -> str:
+    return (_tunnel_file.read_text("utf-8").strip() if _tunnel_file.exists() else "") or "https://downloadivo.onrender.com"
+PUBLIC_TUNNEL = _get_public_tunnel()
 REPORT_FILE = BACKEND_DIR / "monitor_report.json"
+
+def heal_tunnel_if_needed() -> str:
+    """Restarts expired/offline cloudflared quick tunnel and syncs tunnel_url.txt to GitHub."""
+    current_tunnel = _get_public_tunnel()
+    log_path = BACKEND_DIR / "cloudflared.log"
+    log_broken = False
+    try:
+        if log_path.exists():
+            tail = log_path.read_text("utf-8", errors="ignore")[-4096:]
+            if "Unauthorized: Tunnel not found" in tail:
+                log_broken = True
+    except Exception:
+        pass
+
+    ok, _, _ = check_url(f"{current_tunnel}/health", timeout=6) if current_tunnel.startswith("https://") else (False, 0, "")
+    if ok and not log_broken:
+        return current_tunnel
+
+    cloudflared_exe = Path(r"C:\Program Files (x86)\cloudflared\cloudflared.exe")
+    if not cloudflared_exe.exists():
+        return current_tunnel
+
+    print("[TUNNEL] Tunnel offline or expired — restarting cloudflared...")
+    try:
+        subprocess.run(["taskkill", "/F", "/IM", "cloudflared.exe"], capture_output=True, timeout=10)
+        if log_path.exists():
+            log_path.unlink(missing_ok=True)
+        subprocess.Popen(
+            [str(cloudflared_exe), "tunnel", "--url", f"http://127.0.0.1:{PORT}", "--logfile", str(log_path), "--no-autoupdate"],
+            cwd=str(BACKEND_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        import re
+        for _ in range(20):
+            time.sleep(1)
+            if log_path.exists():
+                txt = log_path.read_text("utf-8", errors="ignore")
+                m = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", txt)
+                if m:
+                    new_url = m[-1]
+                    _tunnel_file.write_text(new_url, encoding="utf-8")
+                    subprocess.run(["git", "add", "tunnel_url.txt"], cwd=str(BACKEND_DIR), capture_output=True)
+                    subprocess.run(["git", "commit", "-m", "chore(tunnel): auto-heal active tunnel_url.txt"], cwd=str(BACKEND_DIR), capture_output=True)
+                    subprocess.run(["git", "push", "origin", "main"], cwd=str(BACKEND_DIR), capture_output=True)
+                    print(f"[TUNNEL] Recovered & synced: {new_url}")
+                    return new_url
+    except Exception as e:
+        print(f"[TUNNEL] Recovery failed: {e}")
+    return current_tunnel
 
 PLATFORM_TEST_URLS = {
     "YouTube_Video": "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
@@ -107,13 +160,15 @@ def single_monitoring_cycle() -> dict:
     timestamp = datetime.now().isoformat()
     print(f"\n[{timestamp}] Running Downloadivo Quality & Stability Cycle...")
 
-    # 1. Interior: Backend Health
+    # 1. Interior: Backend Health & Tunnel Self-Heal
+    global PUBLIC_TUNNEL
     local_ok, local_code, _ = check_url(LOCAL_HEALTH, timeout=5)
     version_ok, version_code, v_body = check_url(LOCAL_VERSION, timeout=5)
+    PUBLIC_TUNNEL = heal_tunnel_if_needed() if local_ok else _get_public_tunnel()
     
     # 2. Exterior: Public Cloudflare Tunnel Health
     tunnel_ok, tunnel_code, _ = check_url(f"{PUBLIC_TUNNEL}/health", timeout=10)
-    tunnel_apk_ok, _, _ = check_url(f"{PUBLIC_TUNNEL}/downloadivo.apk", timeout=10)
+    tunnel_apk_ok, _, _ = check_url(f"{PUBLIC_TUNNEL}/Downloadivo_v6.0.4.apk", timeout=10)
 
     # 3. Concurrent Multi-Stream Speed Benchmark
     benchmark = run_concurrent_benchmark(num_concurrent=3)
