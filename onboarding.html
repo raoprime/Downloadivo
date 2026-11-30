@@ -2,314 +2,284 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="theme-color" content="#060608" />
   <title>Downloadivo — Studio Onboarding</title>
-  <script src="https://cdn.tailwindcss.com"></script>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet">
-  <!-- React & Babel -->
-  <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
-  <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
-  <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+  <link rel="manifest" href="/assets/manifest.json" />
+  <link rel="icon" type="image/x-icon" href="/assets/favicon.ico" />
+  <link rel="icon" type="image/png" href="/assets/icon_white.png" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
   <style>
-    *, *::before, *::after {
-      box-sizing: border-box;
-      margin: 0;
-      padding: 0;
-    }
+    *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
     body {
       font-family: 'Inter', -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
       background-color: #060608;
       color: #f4f4f5;
-      margin: 0;
-      padding: 0;
       -webkit-font-smoothing: antialiased;
       display: flex;
       justify-content: center;
       align-items: center;
-      min-height: 100vh;
+      min-height: 100dvh;
       overflow-x: hidden;
     }
     .mobile-frame {
       width: 100%;
       max-width: 420px;
-      height: 100vh;
-      max-height: 890px;
+      min-height: 100dvh;
       background: #060608;
       position: relative;
       display: flex;
       flex-direction: column;
       justify-content: space-between;
       padding: 20px 20px 24px 20px;
-      overflow: hidden;
+      overflow-y: auto;
     }
     @media (min-width: 640px) {
       .mobile-frame {
+        min-height: 0;
         height: 844px;
+        max-height: 92dvh;
         border-radius: 40px;
         border: 8px solid #141418;
         box-shadow: 0 25px 60px -15px rgba(0, 0, 0, 0.9);
       }
     }
+    .glow-top {
+      pointer-events: none;
+      position: absolute;
+      top: 48px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 240px;
+      height: 240px;
+      border-radius: 999px;
+      background: rgba(6, 182, 212, 0.1);
+      filter: blur(80px);
+    }
+    .glow-bottom {
+      pointer-events: none;
+      position: absolute;
+      bottom: 96px;
+      left: 50%;
+      transform: translateX(-50%);
+      width: 240px;
+      height: 240px;
+      border-radius: 999px;
+      background: rgba(139, 92, 246, 0.1);
+      filter: blur(90px);
+    }
+    header {
+      position: relative;
+      z-index: 10;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding-bottom: 8px;
+    }
+    .header-logo { height: 24px; width: auto; object-fit: contain; }
+    .header-right { display: flex; align-items: center; gap: 12px; }
+    .step-pill {
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 600;
+      background: rgba(255, 255, 255, 0.06);
+      border: 1px solid rgba(255, 255, 255, 0.08);
+      color: #d4d4d8;
+      font-variant-numeric: tabular-nums;
+    }
+    .skip-btn {
+      background: none;
+      border: none;
+      color: #a1a1aa;
+      font-size: 12px;
+      font-weight: 500;
+      padding: 8px 6px;
+      cursor: pointer;
+      transition: color 0.15s;
+    }
+    .skip-btn:hover { color: #ffffff; }
+    .slide-container {
+      position: relative;
+      z-index: 10;
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      padding: 10px 0;
+    }
+    .slide { display: none; flex-direction: column; align-items: center; text-align: center; animation: fadeIn 0.25s ease; }
+    .slide.active { display: flex; }
+    @keyframes fadeIn { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: translateY(0); } }
+    .hero-box { position: relative; width: 176px; height: 176px; margin-bottom: 12px; display: flex; align-items: center; justify-content: center; }
+    .hero-box video { width: 100%; height: 100%; object-fit: contain; border-radius: 16px; filter: contrast(1.03); }
+    .hero-badge {
+      display: inline-flex; align-items: center; gap: 6px;
+      padding: 4px 12px; border-radius: 999px;
+      background: rgba(255, 255, 255, 0.05); border: 1px solid rgba(255, 255, 255, 0.08);
+      font-size: 10px; font-weight: 700; letter-spacing: 0.08em; text-transform: uppercase; color: #d4d4d8;
+      margin-bottom: 8px;
+    }
+    .dot-emerald { width: 6px; height: 6px; border-radius: 50%; background: #34d399; }
+    .icon-box {
+      width: 56px; height: 56px; border-radius: 16px;
+      background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex; align-items: center; justify-content: center; color: #ffffff; margin-bottom: 12px;
+    }
+    h1 { font-size: 22px; font-weight: 700; letter-spacing: -0.02em; color: #ffffff; }
+    .subtitle { margin-top: 4px; font-size: 12px; color: #a1a1aa; max-width: 300px; }
+    .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; width: 100%; margin-top: 16px; }
+    .card-sm {
+      padding: 12px; border-radius: 12px;
+      background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07);
+      display: flex; align-items: center; gap: 10px; text-align: left;
+    }
+    .card-icon {
+      width: 32px; height: 32px; flex-shrink: 0; border-radius: 8px;
+      background: rgba(255, 255, 255, 0.06); border: 1px solid rgba(255, 255, 255, 0.08);
+      display: flex; align-items: center; justify-content: center; color: #ffffff;
+    }
+    .card-title { font-size: 12px; font-weight: 600; color: #f4f4f5; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .card-sub { font-size: 10px; color: #71717a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .plat-card {
+      padding: 10px; border-radius: 12px;
+      background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07);
+      display: flex; align-items: center; justify-content: space-between; text-align: left; gap: 6px;
+    }
+    .plat-badge {
+      width: 24px; height: 24px; flex-shrink: 0; border-radius: 6px;
+      display: flex; align-items: center; justify-content: center; font-size: 9px; font-weight: 900;
+    }
+    .plat-tag { font-size: 9px; color: #71717a; flex-shrink: 0; }
+    .list-stack { width: 100%; margin-top: 16px; display: flex; flex-direction: column; gap: 10px; text-align: left; }
+    .feature-row {
+      padding: 12px; border-radius: 12px;
+      background: rgba(255, 255, 255, 0.03); border: 1px solid rgba(255, 255, 255, 0.07);
+      display: flex; align-items: center; gap: 12px;
+    }
+    .feature-sub { font-size: 11px; color: #a1a1aa; line-height: 1.3; }
+    .bottom-bar { position: relative; z-index: 10; padding-top: 10px; display: flex; flex-direction: column; gap: 12px; }
+    .dots { display: flex; align-items: center; justify-content: center; gap: 6px; }
+    .dot-btn {
+      height: 6px; width: 6px; border-radius: 999px; border: none;
+      background: #3f3f46; cursor: pointer; transition: all 0.25s; padding: 0;
+    }
+    .dot-btn.active { width: 24px; background: #ffffff; }
+    .cta-btn {
+      width: 100%; height: 48px; border-radius: 12px; border: none;
+      background: #ffffff; color: #000000; font-weight: 600; font-size: 13.5px;
+      display: flex; align-items: center; justify-content: center; gap: 8px;
+      cursor: pointer; transition: transform 0.1s;
+    }
+    .cta-btn:active { transform: scale(0.98); }
   </style>
 </head>
 <body>
-  <div id="root" class="mobile-frame"></div>
+  <div class="mobile-frame">
+    <div class="glow-top"></div>
+    <div class="glow-bottom"></div>
 
-  <script type="text/babel">
-    const { useState } = React;
+    <header>
+      <img src="/assets/app_logo_white.png" alt="Downloadivo" class="header-logo" />
+      <div class="header-right">
+        <span class="step-pill" id="step-pill">1 / 4</span>
+        <button class="skip-btn" onclick="window.location.href='/'">Skip</button>
+      </div>
+    </header>
 
-    // Platform badges data
+    <div class="slide-container">
+      <div class="slide active" data-step="1">
+        <div class="hero-box">
+          <video autoplay loop muted playsinline poster="/assets/intro_3d_render.jpg">
+            <source src="/assets/intro_3d.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <h1>The Next-Gen Media Suite</h1>
+        <p class="subtitle">All platforms. Zero paywalls. Direct to device.</p>
+        <div class="grid-2">
+          <div class="card-sm"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M12 12c-2-2.67-4-4-6-4a4 4 0 1 0 0 8c2 0 4-1.33 6-4Zm0 0c2 2.67 4 4 6 4a4 4 0 0 0 0-8c-2 0-4 1.33-6 4Z"/></svg></div><div style="min-width:0"><p class="card-title">100% Free</p><p class="card-sub">No Paywalls</p></div></div>
+          <div class="card-sm"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg></div><div style="min-width:0"><p class="card-title">0 Watermarks</p><p class="card-sub">Pure Original</p></div></div>
+          <div class="card-sm"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg></div><div style="min-width:0"><p class="card-title">100% Private</p><p class="card-sub">Device Direct</p></div></div>
+          <div class="card-sm"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></div><div style="min-width:0"><p class="card-title">Turbo Speed</p><p class="card-sub">16-Channel Engine</p></div></div>
+        </div>
+      </div>
+
+      <div class="slide" data-step="2">
+        <div class="hero-badge"><span class="dot-emerald"></span>Universal Compatibility</div>
+        <h1>1,000+ Platforms Supported</h1>
+        <p class="subtitle">Universal media extraction with zero watermark barriers.</p>
+        <div class="grid-2" id="platforms-grid"></div>
+      </div>
+
+      <div class="slide" data-step="3">
+        <div class="icon-box"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></div>
+        <h1>16x Multi-Thread Turbo</h1>
+        <p class="subtitle">Multi-channel acceleration with HTTP 206 Range auto-resume.</p>
+        <div class="list-stack">
+          <div class="feature-row"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg></div><div style="min-width:0"><p class="card-title">16 Parallel Stream Connections</p><p class="feature-sub">Maximizes bandwidth and prevents socket timeouts</p></div></div>
+          <div class="feature-row"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 21h5v-5"/></svg></div><div style="min-width:0"><p class="card-title">HTTP 206 Range Auto-Resume</p><p class="feature-sub">Reconnects cleanly exactly from saved bytes</p></div></div>
+          <div class="feature-row"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="2" width="20" height="20" rx="2.18"/><line x1="7" y1="2" x2="7" y2="22"/><line x1="17" y1="2" x2="17" y2="22"/><line x1="2" y1="12" x2="22" y2="12"/></svg></div><div style="min-width:0"><p class="card-title">Lossless FFmpeg Merging</p><p class="feature-sub">Combines 4K/8K video and audio into universal MP4</p></div></div>
+        </div>
+      </div>
+
+      <div class="slide" data-step="4">
+        <div class="icon-box"><svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg></div>
+        <h1>Studio Quality &amp; PiP</h1>
+        <p class="subtitle">Ad-free streaming, 320kbps audio extraction, and floating PiP.</p>
+        <div class="list-stack">
+          <div class="feature-row"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="5 3 19 12 5 21 5 3"/></svg></div><div style="min-width:0"><p class="card-title">Instant Ad-Free Stream</p><p class="feature-sub">Smooth playback with floating background PiP</p></div></div>
+          <div class="feature-row"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg></div><div style="min-width:0"><p class="card-title">320kbps Studio Audio Extractor</p><p class="feature-sub">Convert music and videos into tagged MP3/M4A</p></div></div>
+          <div class="feature-row"><div class="card-icon"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><line x1="20" y1="4" x2="8.12" y2="15.88"/><line x1="14.47" y1="14.48" x2="20" y2="20"/></svg></div><div style="min-width:0"><p class="card-title">Precision Clip Trimmer</p><p class="feature-sub">Trim and save exact seconds directly to storage</p></div></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="bottom-bar">
+      <div class="dots">
+        <button class="dot-btn active" onclick="goStep(1)" aria-label="Slide 1"></button>
+        <button class="dot-btn" onclick="goStep(2)" aria-label="Slide 2"></button>
+        <button class="dot-btn" onclick="goStep(3)" aria-label="Slide 3"></button>
+        <button class="dot-btn" onclick="goStep(4)" aria-label="Slide 4"></button>
+      </div>
+      <button class="cta-btn" id="cta-btn" onclick="nextStep()">
+        <span id="cta-label">Continue</span>
+      </button>
+    </div>
+  </div>
+
+  <script>
     const platforms = [
-      { name: "YouTube", tag: "4K / 8K • Shorts", badge: "YT", color: "#FF0000" },
-      { name: "Instagram", tag: "Reels • Stories", badge: "IG", color: "#E1306C" },
+      { name: "YouTube", tag: "4K / 8K", badge: "YT", color: "#FF0000" },
+      { name: "Instagram", tag: "Reels • ZIP", badge: "IG", color: "#E1306C" },
       { name: "TikTok", tag: "No Watermark", badge: "TT", color: "#00F2FE" },
-      { name: "X / Twitter", tag: "Videos • GIFs", badge: "X", color: "#FFFFFF" },
-      { name: "Spotify", tag: "320kbps MP3", badge: "SP", color: "#1DB954" },
+      { name: "X / Twitter", tag: "Videos • DP", badge: "X", color: "#FFFFFF" },
+      { name: "Spotify", tag: "320k MP3", badge: "SP", color: "#1DB954" },
       { name: "Reddit", tag: "Audio+Video", badge: "RD", color: "#FF4500" },
       { name: "Facebook", tag: "Watch • HD", badge: "FB", color: "#1877F2" },
-      { name: "1,000+ More", tag: "Universal Engine", badge: "ALL", color: "#10B981" }
+      { name: "1,000+ More", tag: "Universal", badge: "ALL", color: "#10B981" }
     ];
+    const grid = document.getElementById('platforms-grid');
+    platforms.forEach(p => {
+      const card = document.createElement('div');
+      card.className = 'plat-card';
+      card.innerHTML = `<div style="display:flex;align-items:center;gap:8px;min-width:0"><div class="plat-badge" style="background:${p.color}22;color:${p.color};border:1px solid ${p.color}55">${p.badge}</div><span class="card-title">${p.name}</span></div><span class="plat-tag">${p.tag}</span>`;
+      grid.appendChild(card);
+    });
 
-    const slide1Features = [
-      { title: "100% Free", sub: "No Paywalls", icon: "M12 12c-2-2.67-4-4-6-4a4 4 0 1 0 0 8c2 0 4-1.33 6-4Zm0 0c2 2.67 4 4 6 4a4 4 0 0 0 0-8c-2 0-4 1.33-6 4Z" },
-      { title: "0 Watermarks", sub: "Pure Original", icon: "M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z" },
-      { title: "100% Private", sub: "Device Direct", icon: "M7 11V7a5 5 0 0 1 10 0v4 M3 11h18v11H3z" },
-      { title: "Turbo Speed", sub: "16-Channel Engine", icon: "M13 2 3 14h9l-1 8 10-12h-9l1-8z" }
-    ];
-
-    const slide3Features = [
-      { title: "16 Parallel Stream Connections", sub: "Maximizes line bandwidth and eliminates socket timeouts", icon: "M13 2 3 14h9l-1 8 10-12h-9l1-8z" },
-      { title: "HTTP Range Auto-Resume", sub: "Dropout reconnection continues exactly where it left off", icon: "M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8 M3 3v5h5 M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16 M16 21h5v-5" },
-      { title: "Lossless FFmpeg Merging", sub: "Combines 4K/8K video and audio into universal MP4 container", icon: "M12 2v20 M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6" }
-    ];
-
-    const slide4Features = [
-      { title: "Instant Ad-Free Stream", sub: "Zero-buffering playback with floating background PiP", icon: "M5 3l14 9-14 9V3z" },
-      { title: "320kbps Studio Audio Extractor", sub: "Convert any music video to high-fidelity lossless MP3", icon: "M9 18V5l12-2v13 M6 21a3 3 0 1 0 0-6 3 3 0 0 0 0 6z M18 19a3 3 0 1 0 0-6 3 3 0 0 0 0 6z" },
-      { title: "Precision Clip Trimmer", sub: "Trim and save custom seconds directly into device storage", icon: "M6 6a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M18 12a3 3 0 1 0 0 6 3 3 0 0 0 0-6z M8.59 13.51l6.83 3.98 M15.41 6.51l-6.82 3.98" }
-    ];
-
-    function OnboardingApp() {
-      const [step, setStep] = useState(1);
-
-      return (
-        <div className="relative h-full flex flex-col justify-between">
-          {/* Subtle Ambient Background Mesh */}
-          <div className="pointer-events-none absolute top-12 left-1/2 -translate-x-1/2 w-64 h-64 rounded-full bg-cyan-500/10 blur-[90px]" />
-          <div className="pointer-events-none absolute bottom-24 left-1/2 -translate-x-1/2 w-64 h-64 rounded-full bg-violet-500/10 blur-[100px]" />
-
-          {/* Top Header Bar */}
-          <header className="relative z-10 flex items-center justify-between pb-2">
-            <img src="/assets/app_logo_white.png" alt="Downloadivo" className="h-6 w-auto object-contain" />
-            <div className="flex items-center gap-3">
-              <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold bg-white/[0.06] border border-white/[0.08] text-zinc-300 tabular-nums">
-                {step} / 4
-              </span>
-              <button 
-                onClick={() => window.location.href = "/"}
-                className="text-xs font-medium text-zinc-400 hover:text-white transition cursor-pointer"
-              >
-                Skip
-              </button>
-            </div>
-          </header>
-
-          {/* Central Slide Content Container */}
-          <div className="relative z-10 flex-1 flex flex-col justify-center py-2 overflow-hidden">
-            {/* ── SLIDE 1: Hero & 3D Media Core ── */}
-            {step === 1 && (
-              <div className="flex flex-col items-center text-center animate-fadeIn">
-                <div className="relative w-44 h-44 sm:w-48 sm:h-48 flex items-center justify-center mb-3">
-                  <div className="absolute inset-2 rounded-full bg-cyan-500/15 blur-[40px] pointer-events-none" />
-                  <video
-                    autoPlay
-                    loop
-                    muted
-                    playsInline
-                    poster="/assets/intro_3d_render.jpg"
-                    className="w-full h-full object-contain rounded-2xl drop-shadow-[0_15px_30px_rgba(0,0,0,0.8)] filter contrast-[1.03]"
-                  >
-                    <source src="/assets/intro_3d.mp4" type="video/mp4" />
-                    <img src="/assets/intro_3d_render.jpg" alt="Downloadivo 3D Media Core" className="w-full h-full object-contain rounded-2xl" />
-                  </video>
-                </div>
-
-                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
-                  The Next-Gen Media Suite
-                </h1>
-                <p className="mt-1 text-xs text-zinc-400 max-w-[280px]">
-                  All platforms. Zero paywalls. Direct to device.
-                </p>
-
-                {/* 2x2 Bento Grid */}
-                <div className="grid grid-cols-2 gap-2.5 w-full mt-4">
-                  {slide1Features.map((f, i) => (
-                    <div key={i} className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.07] flex items-center gap-2.5 text-left">
-                      <div className="w-8 h-8 shrink-0 rounded-lg bg-white/[0.06] border border-white/[0.08] flex items-center justify-center text-white">
-                        <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <path d={f.icon} />
-                        </svg>
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-zinc-100 truncate">{f.title}</p>
-                        <p className="text-[10px] text-zinc-500 truncate">{f.sub}</p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* ── SLIDE 2: Universal Platforms ── */}
-            {step === 2 && (
-              <div className="flex flex-col items-center text-center animate-fadeIn">
-                <div className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/[0.05] border border-white/[0.08] text-[10px] font-bold tracking-wider text-zinc-300 uppercase mb-2">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
-                  Universal Compatibility
-                </div>
-
-                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
-                  1,000+ Platforms Supported
-                </h1>
-                <p className="mt-1 text-xs text-zinc-400 max-w-[300px]">
-                  Universal media extraction with zero watermark barriers.
-                </p>
-
-                {/* Platforms Grid */}
-                <div className="grid grid-cols-2 gap-2.5 w-full mt-4">
-                  {platforms.map((p, i) => (
-                    <div key={i} className="p-2.5 rounded-xl bg-white/[0.03] border border-white/[0.07] flex items-center justify-between text-left">
-                      <div className="flex items-center gap-2 min-w-0">
-                        <div 
-                          className="w-6 h-6 shrink-0 rounded-md flex items-center justify-center text-[9px] font-black"
-                          style={{ backgroundColor: `${p.color}22`, color: p.color, border: `1px solid ${p.color}55` }}
-                        >
-                          {p.badge}
-                        </div>
-                        <span className="text-xs font-semibold text-zinc-100 truncate">{p.name}</span>
-                      </div>
-                      <span className="text-[9px] text-zinc-500 shrink-0 ml-1">{p.tag.split("•")[0]}</span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* ── SLIDE 3: Turbo Engine ── */}
-            {step === 3 && (
-              <div className="flex flex-col items-center text-center animate-fadeIn">
-                <div className="w-14 h-14 rounded-2xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center text-white mb-3 shadow-lg">
-                  <svg className="w-7 h-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2" />
-                  </svg>
-                </div>
-
-                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
-                  16x Multi-Thread Turbo
-                </h1>
-                <p className="mt-1 text-xs text-zinc-400 max-w-[300px]">
-                  16-channel Aria2c acceleration with instant HTTP Range auto-resume.
-                </p>
-
-                {/* Linear Features List */}
-                <div className="space-y-2.5 w-full mt-4 text-left">
-                  {slide3Features.map((f, i) => (
-                    <div key={i} className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.07] flex items-center gap-3">
-                      <div className="w-8 h-8 shrink-0 rounded-lg bg-white/[0.06] border border-white/[0.08] flex items-center justify-center text-zinc-100">
-                        <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <path d={f.icon} />
-                        </svg>
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-zinc-100 truncate">{f.title}</p>
-                        <p className="text-[11px] text-zinc-400 leading-tight line-clamp-1">{f.sub}</p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            {/* ── SLIDE 4: Studio Quality & PiP ── */}
-            {step === 4 && (
-              <div className="flex flex-col items-center text-center animate-fadeIn">
-                <div className="w-14 h-14 rounded-2xl bg-white/[0.04] border border-white/[0.08] flex items-center justify-center text-white mb-3 shadow-lg">
-                  <svg className="w-7 h-7" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                    <polygon points="5 3 19 12 5 21 5 3" />
-                  </svg>
-                </div>
-
-                <h1 className="text-xl sm:text-2xl font-bold tracking-tight text-white">
-                  Studio Quality & PiP
-                </h1>
-                <p className="mt-1 text-xs text-zinc-400 max-w-[300px]">
-                  Ad-free streaming, 320kbps audio extraction, and floating PiP.
-                </p>
-
-                {/* Linear Features List */}
-                <div className="space-y-2.5 w-full mt-4 text-left">
-                  {slide4Features.map((f, i) => (
-                    <div key={i} className="p-3 rounded-xl bg-white/[0.03] border border-white/[0.07] flex items-center gap-3">
-                      <div className="w-8 h-8 shrink-0 rounded-lg bg-white/[0.06] border border-white/[0.08] flex items-center justify-center text-zinc-100">
-                        <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                          <path d={f.icon} />
-                        </svg>
-                      </div>
-                      <div className="min-w-0">
-                        <p className="text-xs font-semibold text-zinc-100 truncate">{f.title}</p>
-                        <p className="text-[11px] text-zinc-400 leading-tight line-clamp-1">{f.sub}</p>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-          </div>
-
-          {/* Bottom Action Area (Always Fixed & Perfectly Visible) */}
-          <div className="relative z-10 pt-2 space-y-3">
-            {/* Expanding Spring Pagination Indicator */}
-            <div className="flex items-center justify-center gap-1.5">
-              {[1, 2, 3, 4].map((idx) => (
-                <button
-                  key={idx}
-                  onClick={() => setStep(idx)}
-                  className={`h-1.5 rounded-full transition-all duration-300 cursor-pointer ${
-                    step === idx ? "w-6 bg-white" : "w-1.5 bg-zinc-700 hover:bg-zinc-500"
-                  }`}
-                />
-              ))}
-            </div>
-
-            {/* Solid High-Contrast CTA Button */}
-            <button
-              id="cta-continue-btn"
-              onClick={() => {
-                if (step < 4) setStep(step + 1);
-                else window.location.href = "/";
-              }}
-              className="w-full h-12 py-3 rounded-xl bg-white text-black font-semibold text-xs sm:text-sm flex items-center justify-center gap-2 active:scale-[0.98] transition cursor-pointer shadow-md shadow-white/5"
-            >
-              <span>{step === 4 ? "Get Started with Downloadivo" : "Continue"}</span>
-              <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round">
-                {step === 4 ? (
-                  <polyline points="20 6 9 17 4 12" />
-                ) : (
-                  <>
-                    <line x1="5" y1="12" x2="19" y2="12" />
-                    <polyline points="12 5 19 12 12 19" />
-                  </>
-                )}
-              </svg>
-            </button>
-          </div>
-        </div>
-      );
+    let step = 1;
+    function goStep(n) {
+      step = n;
+      document.getElementById('step-pill').textContent = `${step} / 4`;
+      document.querySelectorAll('.slide').forEach(el => el.classList.toggle('active', Number(el.dataset.step) === step));
+      document.querySelectorAll('.dot-btn').forEach((el, i) => el.classList.toggle('active', i + 1 === step));
+      document.getElementById('cta-label').textContent = step === 4 ? 'Get Started with Downloadivo' : 'Continue';
     }
-
-    ReactDOM.render(<OnboardingApp />, document.getElementById("root"));
+    function nextStep() {
+      if (step < 4) goStep(step + 1);
+      else window.location.href = '/';
+    }
   </script>
 </body>
 </html>

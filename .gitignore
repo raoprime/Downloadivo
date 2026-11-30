@@ -8,7 +8,7 @@ downloads/*
 *.part
 *.ytdl
 cloudflared.log
-tunnel_url.txt
+.runtime_cookies.txt
 bin/*.exe
 bin/
 *.exe

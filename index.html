@@ -4,6 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#09090b" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>Downloadivo — Universal Media Studio</title>
@@ -39,12 +40,12 @@
       background-color: var(--bg);
       color: var(--text);
       font-family: 'Inter', -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
-      min-height: 100vh;
+      min-height: 100dvh;
       display: flex;
       flex-direction: column;
       align-items: center;
       justify-content: center;
-      padding: 24px;
+      padding: 84px 20px 28px 20px;
       -webkit-font-smoothing: antialiased;
       font-feature-settings: "cv02", "cv03", "cv04", "cv11", "ss01";
     }
@@ -924,23 +925,44 @@
     }
 
     @media (max-width: 600px) {
+      body {
+        justify-content: flex-start;
+        padding: 76px 14px 24px 14px;
+      }
       .top-header {
-        padding: 10px 16px;
+        padding: 10px 14px;
+        gap: 8px;
       }
       .brand-logo-img {
-        height: 32px;
+        height: 30px;
       }
       .tunnel-label {
         display: none;
       }
       .tunnel-host {
-        max-width: 120px !important;
+        max-width: 110px !important;
       }
-      .header-btn span {
+      .header-btn .kbd-shortcut,
+      .header-btn.local-only span {
         display: none;
       }
       .header-btn {
-        padding: 7px;
+        padding: 6px 10px;
+        font-size: 11.5px;
+      }
+      .progress-title,
+      .done-filename {
+        max-width: 100% !important;
+      }
+      .card-footer,
+      .trimmer-inputs,
+      .done-actions-row {
+        flex-wrap: wrap;
+        gap: 8px;
+      }
+      .download-action-btn {
+        width: 100%;
+        justify-content: center;
       }
     }
 
@@ -986,13 +1008,13 @@
     </div>
 
     <!-- Android App Direct Download Button -->
-    <a href="/Downloadivo_v6.0.3.apk" download="Downloadivo_v6.0.3.apk" class="header-btn" style="text-decoration: none; color: #10b981; border-color: rgba(16, 185, 129, 0.3); background: rgba(16, 185, 129, 0.1);" title="Download Android Mobile App (v6.0.3 Video Scrubbing & Zero Black Frame APK)">
+    <a id="apk-download-btn" href="/Downloadivo_v6.0.4.apk" download="Downloadivo_v6.0.4.apk" class="header-btn" style="text-decoration: none; color: #10b981; border-color: rgba(16, 185, 129, 0.3); background: rgba(16, 185, 129, 0.1);" title="Download Android Mobile App (v6.0.4)">
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
         <polyline points="7 10 12 15 17 10"></polyline>
         <line x1="12" y1="15" x2="12" y2="3"></line>
       </svg>
-      <span>Android App (v6.0.3)</span>
+      <span id="apk-btn-label">App v6.0.4</span>
     </a>
 
     <button class="header-btn local-only" onclick="openFolder()" title="Open Downloads Directory">
@@ -1079,12 +1101,12 @@
           <div class="trimmer-inputs">
             <div class="trimmer-field">
               <label>Start</label>
-              <input type="text" id="trim-start" placeholder="00:00" maxlength="8" />
+              <input type="text" id="trim-start" placeholder="00:00" maxlength="12" />
             </div>
             <span class="trimmer-sep">➔</span>
             <div class="trimmer-field">
               <label>End</label>
-              <input type="text" id="trim-end" placeholder="00:30" maxlength="8" />
+              <input type="text" id="trim-end" placeholder="00:30" maxlength="12" />
             </div>
             <button type="button" class="trimmer-clear-btn" onclick="clearTrimmer()">Clear</button>
           </div>
@@ -1127,6 +1149,7 @@
               <span id="progress-timer">0.0s</span>
             </span>
             <span id="progress-eta"></span>
+            <button type="button" id="btn-cancel-task" onclick="cancelActiveTask()" style="display:none; margin-left:6px; padding:2px 8px; border-radius:6px; border:1px solid rgba(244,63,94,0.4); background:rgba(244,63,94,0.12); color:#fb7185; font-size:11px; font-weight:600; cursor:pointer;">Cancel</button>
           </div>
         </div>
       </div>
@@ -1212,9 +1235,14 @@
   <script>
     let selectedFormat = 'best';
     let currentDetectedType = 'generic';
-    let pollInterval = null;
+    let currentDetectedIconKey = 'globe';
+    let activeTaskId = '';
+    let pollTimeout = null;
+    let pollAbortController = null;
     let lastFinishedFilename = '';
     let lastFinishedTaskId = '';
+    let lastPreviewUrl = '';
+    let lastPreviewData = null;
     let previewDebounce = null;
     let downloadStartTs = 0;
     let timerTickInterval = null;
@@ -1291,12 +1319,36 @@
     urlInput.addEventListener('input', () => handleUrlChange());
     urlInput.addEventListener('paste', () => setTimeout(handleUrlChange, 10));
     urlInput.addEventListener('keydown', (e) => {
-      if (e.key === 'Enter') triggerDownload();
+      if (e.key === 'Enter' && !startBtn.disabled) triggerDownload();
     });
+
+    function clearTrimmer(closePanel = false) {
+      const s = document.getElementById('trim-start');
+      const e = document.getElementById('trim-end');
+      if (s) s.value = '';
+      if (e) e.value = '';
+      if (closePanel) {
+        trimmerOpen = false;
+        const body = document.getElementById('trimmer-body');
+        const label = document.getElementById('trimmer-toggle-label');
+        if (body) body.style.display = 'none';
+        if (label) label.textContent = '+ Trim Range';
+      }
+    }
+
+    function stopActivePolling() {
+      if (pollTimeout) { clearTimeout(pollTimeout); pollTimeout = null; }
+      if (pollAbortController) { pollAbortController.abort(); pollAbortController = null; }
+      activeTaskId = '';
+      const cancelBtn = document.getElementById('btn-cancel-task');
+      if (cancelBtn) cancelBtn.style.display = 'none';
+    }
 
     function handleUrlChange() {
       const text = urlInput.value.trim();
       clearTimeout(previewDebounce);
+      if (errorTimeout) { clearTimeout(errorTimeout); errorTimeout = null; }
+      if (metadataAbortController) { metadataAbortController.abort(); metadataAbortController = null; }
 
       if (text) {
         clearBtn.classList.add('show');
@@ -1308,9 +1360,15 @@
       if (!text) {
         const trimmerSection = document.getElementById('trimmer-section');
         if (trimmerSection) trimmerSection.style.display = 'none';
-        clearTrimmer();
+        clearTrimmer(true);
+        stopActivePolling();
+        stopLiveStopwatch();
+        doneCard.classList.remove('show');
+        progressBox.classList.remove('show');
         optionsSection.classList.remove('show');
         previewStrip.classList.remove('show');
+        lastPreviewUrl = '';
+        lastPreviewData = null;
         badgeIconSvg.innerHTML = SVG_ICONS.globe;
         badgeText.textContent = 'Link';
         detectedStatus.textContent = 'Paste any media link above';
@@ -1321,15 +1379,22 @@
         return;
       }
 
-      // Valid URL entered: enable download button & show tailored options
+      const urls = extractUrls(text);
+      const primaryUrl = urls.length > 0 ? urls[0] : (text.startsWith('@') ? `https://www.instagram.com/${text.slice(1)}/` : text);
+      if (primaryUrl !== lastPreviewUrl) {
+        previewStrip.classList.remove('show');
+        lastPreviewData = null;
+      }
+
+      // Enable download button when URL looks valid
       startBtn.disabled = false;
-      const media = detectMediaType(text);
-      setMediaCategory(media.type, media.label, media.iconKey);
+      const media = detectMediaType(primaryUrl);
+      setMediaCategory(media.type, media.label, media.iconKey, lastPreviewUrl === primaryUrl ? lastPreviewData : null);
       optionsSection.classList.add('show');
 
       // Fetch background metadata preview
       previewDebounce = setTimeout(() => {
-        fetchMetadataPreview(text);
+        fetchMetadataPreview(primaryUrl);
       }, 300);
     }
 
@@ -1345,65 +1410,77 @@
       if (u.includes('youtube.com/post/') || u.includes('community?lb=')) {
         return { type: 'yt_post', label: 'YouTube Post', iconKey: 'youtube' };
       }
-      // YouTube Channel Branding
-      if ((u.includes('youtube.com/@') || u.includes('youtube.com/channel/')) && !u.includes('/watch') && !u.includes('/shorts')) {
+      // YouTube Channel Branding (exclude video/channel sub-tabs)
+      if ((u.includes('youtube.com/@') || u.includes('youtube.com/channel/')) &&
+          !['/watch', '/shorts', '/post/', 'lb=', '/playlist', '/videos', '/streams', '/community', '/featured', '/about'].some(k => u.includes(k))) {
         return { type: 'yt_channel', label: 'YouTube Channel Art', iconKey: 'youtube' };
       }
       if (u.includes('/shorts/')) return { type: 'yt_shorts', label: 'YouTube Shorts', iconKey: 'youtube' };
       if (u.includes('youtube.com') || u.includes('youtu.be')) return { type: 'yt_video', label: 'YouTube Video', iconKey: 'youtube' };
-      
+
       // Instagram Reels vs Share vs Posts vs Profile DP
-      if (u.includes('instagram.com/reel')) return { type: 'ig_reel', label: 'Instagram Reel', iconKey: 'instagram' };
-      if (u.includes('instagram.com/share/')) return { type: 'ig_reel', label: 'Instagram Share Link', iconKey: 'instagram' };
-      if (u.includes('instagram.com/p/') || u.includes('instagram.com/tv/')) return { type: 'ig_post', label: 'Instagram Media', iconKey: 'instagram' };
+      if (/instagram\.com\/(?:[a-z0-9_.]+\/)?(?:reel|reels)\//i.test(u)) return { type: 'ig_reel', label: 'Instagram Reel', iconKey: 'instagram' };
+      if (u.includes('instagram.com/share/') || u.includes('instagr.am/') || u.includes('ig.me/')) return { type: 'ig_reel', label: 'Instagram Share Link', iconKey: 'instagram' };
+      if (/instagram\.com\/(?:[a-z0-9_.]+\/)?(?:p|tv)\//i.test(u)) return { type: 'ig_post', label: 'Instagram Media', iconKey: 'instagram' };
       if (u.includes('instagram.com/') || u.startsWith('@')) {
         const m = u.match(/(?:instagram\.com\/)?@?([a-z0-9_\.]+)/);
-        if (m && !['explore', 'reels', 'direct', 'stories', 'accounts', 'share'].includes(m[1])) {
+        if (m && !['p', 'reel', 'reels', 'tv', 'explore', 'direct', 'stories', 'accounts', 'share', 's', 'highlights', 'login'].includes(m[1])) {
           return { type: 'ig_profile', label: 'Instagram DP', iconKey: 'instagram' };
         }
       }
-      if (u.includes('pinterest.') || u.includes('pin.it/')) return { type: 'generic', label: 'Pinterest Media', iconKey: 'generic' };
+      if (u.includes('pinterest.') || u.includes('pin.it/')) return { type: 'pinterest', label: 'Pinterest Media', iconKey: 'globe' };
 
       // Twitter / X Profile DP vs Tweet
-      if ((u.includes('twitter.com') || u.includes('x.com')) && !u.includes('/status/')) {
-        return { type: 'twitter_profile', label: 'Twitter / X DP', iconKey: 'twitter' };
+      if ((u.includes('twitter.com/') || u.includes('x.com/')) && !u.includes('/status/')) {
+        const tm = u.match(/(?:twitter|x)\.com\/([a-z0-9_]+)/);
+        if (tm && !['home', 'explore', 'notifications', 'messages', 'search', 'i', 'settings', 'intent', 'hashtag', 'compose', 'login', 'share'].includes(tm[1])) {
+          return { type: 'twitter_profile', label: 'Twitter / X DP', iconKey: 'twitter' };
+        }
       }
       if (u.includes('twitter.com') || u.includes('x.com')) return { type: 'twitter', label: 'X / Twitter', iconKey: 'twitter' };
 
       if (u.includes('spotify.com')) return { type: 'spotify', label: 'Spotify Track', iconKey: 'spotify' };
       if (u.includes('tiktok.com')) return { type: 'tiktok', label: 'TikTok Video', iconKey: 'video' };
-      if (/\.(mp3|wav|m4a|flac|aac)($|\?)/.test(u)) return { type: 'direct_audio', label: 'Audio File', iconKey: 'music' };
+      if (/\.(mp3|wav|m4a|flac|aac|ogg)($|\?)/.test(u)) return { type: 'direct_audio', label: 'Audio File', iconKey: 'music' };
       if (/\.(mp4|mkv|webm|mov)($|\?)/.test(u)) return { type: 'direct_video', label: 'Video File', iconKey: 'video' };
       return { type: 'generic', label: 'Web Media', iconKey: 'globe' };
     }
 
-    function setMediaCategory(type, label = 'Web Media', iconKey = 'globe') {
+    function setMediaCategory(type, label = 'Web Media', iconKey = 'globe', infoData = null) {
+      const prevType = currentDetectedType;
       currentDetectedType = type;
-      badgeIconSvg.innerHTML = SVG_ICONS[iconKey] || SVG_ICONS.globe;
+      currentDetectedIconKey = iconKey || 'globe';
+      badgeIconSvg.innerHTML = SVG_ICONS[currentDetectedIconKey] || SVG_ICONS.globe;
       badgeText.textContent = label;
       detectedStatus.textContent = `Detected ${label} · Ready`;
 
+      const sizes = (infoData && infoData.format_sizes) || {};
+      const fmtSize = (k) => sizes[k] ? ` (${sizes[k]})` : '';
+      const resArr = (infoData && Array.isArray(infoData.resolutions)) ? infoData.resolutions : [];
+
       let chips = [];
       if (type === 'yt_video') {
-        chips = [
-          { fmt: 'best', label: 'Best Quality (Auto / Max 8K)', active: true },
-          { fmt: '8k', label: '8K Ultra HD (4320p)', is8k: true },
-          { fmt: '4k', label: '4K Ultra HD (2160p)' },
-          { fmt: '1080p', label: '1080p Full HD' },
-          { fmt: '720p', label: '720p HD' },
-          { fmt: '480p', label: '480p SD' },
-          { fmt: 'mp3', label: 'MP3 Audio (320k)' },
-          { fmt: 'thumbnail', label: 'Cover Art' },
-        ];
+        const hasRes = (r) => resArr.length === 0 || resArr.some(x => Number(x) >= r);
+        chips.push({ fmt: 'best', label: `Best Quality${fmtSize('best')}`, active: true });
+        if (infoData?.is_8k || resArr.includes(4320)) chips.push({ fmt: '8k', label: `8K UHD${fmtSize('8k')}`, is8k: true });
+        if (infoData?.is_4k || hasRes(2160)) chips.push({ fmt: '4k', label: `4K UHD${fmtSize('4k')}` });
+        if (resArr.includes(1440)) chips.push({ fmt: '2k', label: `2K 1440p${fmtSize('2k')}` });
+        if (hasRes(1080)) chips.push({ fmt: '1080p', label: `1080p FHD${fmtSize('1080p')}` });
+        if (hasRes(720)) chips.push({ fmt: '720p', label: `720p HD${fmtSize('720p')}` });
+        chips.push({ fmt: '480p', label: `480p SD${fmtSize('480p')}` });
+        if (resArr.includes(360) || resArr.length === 0) chips.push({ fmt: '360p', label: `360p${fmtSize('360p')}` });
+        chips.push({ fmt: 'mp3', label: `MP3 320k${fmtSize('mp3')}` });
+        chips.push({ fmt: 'm4a', label: `M4A Audio${fmtSize('m4a')}` });
+        chips.push({ fmt: 'thumbnail', label: 'Cover Art' });
       } else if (type === 'yt_shorts' || type === 'ig_reel') {
         chips = [
-          { fmt: 'best', label: 'Original Video (HD)', active: true },
-          { fmt: 'mp3', label: 'Audio Only (MP3)' },
+          { fmt: 'best', label: `Original Video HD${fmtSize('best')}`, active: true },
+          { fmt: 'mp3', label: `Audio (MP3)${fmtSize('mp3')}` },
           { fmt: 'thumbnail', label: 'Cover Image' },
         ];
       } else if (type === 'ig_post') {
         chips = [
-          { fmt: 'best', label: 'Original HD (Photos / Carousel + ZIP)', active: true },
+          { fmt: 'best', label: 'Original HD (Photo / Carousel ZIP)', active: true },
           { fmt: 'mp3', label: 'Audio (MP3 320k)' },
           { fmt: 'thumbnail', label: 'Cover Photo' },
         ];
@@ -1415,7 +1492,7 @@
       } else if (type === 'yt_channel') {
         chips = [
           { fmt: 'avatar', label: 'Channel Avatar (DP HD)', active: true },
-          { fmt: 'banner', label: 'Channel Banner (2560x1440 HD)' },
+          { fmt: 'banner', label: 'Channel Banner (2560x1440)' },
           { fmt: 'best', label: 'Both (Avatar + Banner ZIP)' },
         ];
       } else if (type === 'ig_profile' || type === 'twitter_profile') {
@@ -1424,23 +1501,31 @@
         ];
       } else if (type === 'spotify') {
         chips = [
-          { fmt: 'mp3', label: 'Full Song (MP3 320k)', active: true },
+          { fmt: 'mp3', label: `MP3 320k${fmtSize('mp3')}`, active: true },
+          { fmt: '256k', label: `MP3 256k${fmtSize('256k')}` },
+          { fmt: '192k', label: `MP3 192k${fmtSize('192k')}` },
+          { fmt: 'm4a', label: `M4A${fmtSize('m4a')}` },
           { fmt: 'thumbnail', label: 'Album Artwork' },
         ];
       } else if (type === 'direct_audio') {
         chips = [
           { fmt: 'mp3', label: 'Audio (MP3)', active: true },
+          { fmt: 'm4a', label: 'AAC (M4A)' },
+        ];
+      } else if (type === 'pinterest') {
+        chips = [
+          { fmt: 'best', label: 'Original HD Media', active: true },
+          { fmt: 'thumbnail', label: 'Cover Image' },
         ];
       } else {
         chips = [
-          { fmt: 'best', label: 'Full Quality Video', active: true },
-          { fmt: 'mp3', label: 'Audio (MP3)' },
+          { fmt: 'best', label: `Full Quality Video${fmtSize('best')}`, active: true },
+          { fmt: '720p', label: `720p HD${fmtSize('720p')}` },
+          { fmt: 'mp3', label: `Audio (MP3)${fmtSize('mp3')}` },
         ];
       }
 
-      // Check if current format is valid for new chips, else default to primary active
-      const hasFmt = chips.some(c => c.fmt === selectedFormat);
-      if (!hasFmt) {
+      if (prevType !== type || !chips.some(c => c.fmt === selectedFormat)) {
         selectedFormat = chips.find(c => c.active)?.fmt || 'best';
       }
 
@@ -1450,8 +1535,9 @@
 
       const trimmerSection = document.getElementById('trimmer-section');
       if (trimmerSection) {
-        const canTrim = ['yt_video', 'yt_shorts', 'ig_reel', 'twitter', 'tiktok', 'direct_video', 'generic'].includes(type);
+        const canTrim = ['yt_video', 'yt_shorts', 'ig_reel', 'twitter', 'tiktok', 'spotify', 'direct_audio', 'direct_video', 'generic'].includes(type);
         trimmerSection.style.display = canTrim ? 'block' : 'none';
+        if (!canTrim) clearTrimmer(true);
       }
 
       updateButtonLabel();
@@ -1468,13 +1554,6 @@
       }
     }
 
-    function clearTrimmer() {
-      const s = document.getElementById('trim-start');
-      const e = document.getElementById('trim-end');
-      if (s) s.value = '';
-      if (e) e.value = '';
-    }
-
     function selectFormatChip(btn, fmt) {
       document.querySelectorAll('.opt-chip').forEach(b => b.classList.remove('active'));
       btn.classList.add('active');
@@ -1487,20 +1566,26 @@
         btnText.textContent = 'Download Channel Avatar (HD)';
       } else if (selectedFormat === 'banner') {
         btnText.textContent = 'Download Channel Banner (2560x1440)';
-      } else if (selectedFormat === 'mp3') {
-        btnText.textContent = 'Download Audio (320k)';
+      } else if (selectedFormat === 'mp3' || selectedFormat === '256k' || selectedFormat === '192k' || selectedFormat === '128k') {
+        btnText.textContent = `Download MP3 (${selectedFormat === 'mp3' ? '320k' : selectedFormat})`;
+      } else if (selectedFormat === 'm4a') {
+        btnText.textContent = 'Download Lossless M4A';
       } else if (selectedFormat === 'thumbnail') {
         btnText.textContent = 'Download Cover';
       } else if (selectedFormat === '8k') {
         btnText.textContent = 'Download 8K Ultra HD';
       } else if (selectedFormat === '4k') {
         btnText.textContent = 'Download 4K Ultra HD';
+      } else if (selectedFormat === '2k') {
+        btnText.textContent = 'Download 2K 1440p';
       } else if (selectedFormat === '1080p') {
         btnText.textContent = 'Download 1080p FHD';
       } else if (selectedFormat === '720p') {
         btnText.textContent = 'Download 720p HD';
       } else if (selectedFormat === '480p') {
         btnText.textContent = 'Download 480p SD';
+      } else if (selectedFormat === '360p') {
+        btnText.textContent = 'Download 360p Video';
       } else if (currentDetectedType === 'yt_post') {
         btnText.textContent = 'Download Community Post HD';
       } else if (currentDetectedType === 'ig_profile') {
@@ -1511,14 +1596,19 @@
         btnText.textContent = 'Download Channel Branding ZIP';
       } else if (currentDetectedType === 'ig_post') {
         btnText.textContent = 'Download Instagram HD';
+      } else if (currentDetectedType === 'spotify') {
+        btnText.textContent = 'Download MP3';
+      } else if (currentDetectedType === 'pinterest') {
+        btnText.textContent = 'Download Pinterest HD';
       } else {
-        btnText.textContent = currentDetectedType === 'spotify' ? 'Download MP3' : 'Download Video (Max 8K)';
+        btnText.textContent = currentDetectedType === 'yt_video' ? 'Download Video (Max 8K)' : 'Download Full Quality';
       }
     }
 
     let metadataAbortController = null;
 
     async function fetchMetadataPreview(url) {
+      if (!/^https?:\/\//i.test(url)) return;
       if (metadataAbortController) {
         metadataAbortController.abort();
       }
@@ -1532,8 +1622,21 @@
           body: JSON.stringify({ url }),
           signal
         });
-        if (!res.ok) return;
+        if (!res.ok) {
+          previewStrip.classList.remove('show');
+          lastPreviewData = null;
+          try {
+            const errBody = await res.json();
+            if (errBody && (errBody.detail || errBody.error)) {
+              showError(errBody.detail || errBody.error);
+            }
+          } catch (_) {}
+          return;
+        }
         const data = await res.json();
+        lastPreviewUrl = url;
+        lastPreviewData = data;
+        setMediaCategory(currentDetectedType, badgeText.textContent, currentDetectedIconKey, data);
 
         if (data.title) {
           document.getElementById('prev-title').textContent = data.title;
@@ -1559,12 +1662,15 @@
           } else if (data.is_channel) {
             detectedStatus.innerHTML = `<span style="color: #f59e0b; font-weight: 500;">YouTube Channel Art & Avatar Ready</span>`;
           }
-          document.getElementById('prev-author').textContent = `${data.uploader || ''} ${data.duration ? '• ' + data.duration : ''}${extra}`;
+          const authorBits = [data.uploader, data.duration].filter(Boolean).join(' • ');
+          document.getElementById('prev-author').textContent = `${authorBits}${authorBits && extra ? '' : extra.replace(/^ • /, '')}${authorBits ? extra : ''}`;
+          const prevImg = document.getElementById('prev-img');
           if (data.thumbnail) {
-            document.getElementById('prev-img').src = data.thumbnail;
-            document.getElementById('prev-img').style.display = 'block';
+            prevImg.onerror = () => { prevImg.style.display = 'none'; };
+            prevImg.src = data.thumbnail;
+            prevImg.style.display = 'block';
           } else {
-            document.getElementById('prev-img').style.display = 'none';
+            prevImg.style.display = 'none';
           }
           previewStrip.classList.add('show');
         }
@@ -1573,15 +1679,55 @@
       }
     }
 
+    function copyTextSafe(text, successMsg, fallbackPrompt) {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => showToast(successMsg)).catch(() => {
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.select();
+            document.execCommand('copy');
+            document.body.removeChild(ta);
+            showToast(successMsg);
+          } catch (_) {
+            prompt(fallbackPrompt, text);
+          }
+        });
+      } else {
+        try {
+          const ta = document.createElement('textarea');
+          ta.value = text;
+          ta.style.position = 'fixed';
+          ta.style.opacity = '0';
+          document.body.appendChild(ta);
+          ta.select();
+          document.execCommand('copy');
+          document.body.removeChild(ta);
+          showToast(successMsg);
+        } catch (_) {
+          prompt(fallbackPrompt, text);
+        }
+      }
+    }
+
     async function pasteLink() {
       try {
-        const text = await navigator.clipboard.readText();
-        if (text) {
-          urlInput.value = text;
-          handleUrlChange();
+        if (navigator.clipboard && navigator.clipboard.readText) {
+          const text = await navigator.clipboard.readText();
+          if (text) {
+            urlInput.value = text;
+            handleUrlChange();
+            return;
+          }
         }
+        urlInput.focus();
+        showToast('Long-press input and tap Paste');
       } catch (_) {
         urlInput.focus();
+        showToast('Clipboard access blocked — paste manually');
       }
     }
 
@@ -1597,19 +1743,64 @@
       span.textContent = `⚠️ ${cleanMsg}`;
       detectedStatus.appendChild(span);
       errorTimeout = setTimeout(() => {
-        detectedStatus.textContent = 'Ready to download';
+        if (urlInput.value.trim()) {
+          detectedStatus.textContent = 'Ready to download';
+        }
       }, 10000);
     }
 
+    function parseTsSeconds(ts) {
+      const s = (ts || '').trim();
+      if (!s) return NaN;
+      if (!/^(?:\d{1,2}:)?\d{1,2}:\d{2}(?:\.\d+)?$|^\d+(?:\.\d+)?$/.test(s)) return NaN;
+      if (s.includes(':')) {
+        const parts = s.split(':').map(Number);
+        if (parts.length === 2) return parts[0] * 60 + parts[1];
+        if (parts.length === 3) return parts[0] * 3600 + parts[1] * 60 + parts[2];
+      }
+      return Number(s);
+    }
+
+    async function cancelActiveTask() {
+      const tid = activeTaskId;
+      stopActivePolling();
+      stopLiveStopwatch();
+      progressBox.classList.remove('show');
+      if (tid) {
+        try { await fetch(`/cancel/${tid}`, { method: 'POST' }); } catch (_) {}
+      }
+      showError('Download cancelled.');
+      resetButton();
+    }
+
     async function triggerDownload() {
+      if (startBtn.disabled) return;
       const text = urlInput.value.trim();
       const urls = extractUrls(text);
-      const targetUrl = urls.length > 0 ? urls[0] : text;
-      if (!targetUrl || !targetUrl.startsWith('http')) {
+      let targetUrl = urls.length > 0 ? urls[0] : (text.startsWith('@') ? `https://www.instagram.com/${text.slice(1)}/` : text);
+      if (!targetUrl || !/^https?:\/\//i.test(targetUrl)) {
+        showError('Please enter a valid http:// or https:// media URL');
         urlInput.focus();
         return;
       }
 
+      const trimStart = (document.getElementById('trim-start') ? document.getElementById('trim-start').value : '').trim();
+      const trimEnd = (document.getElementById('trim-end') ? document.getElementById('trim-end').value : '').trim();
+      if ((trimStart && !trimEnd) || (!trimStart && trimEnd)) {
+        showError('Please enter both Start and End timestamps for trimming.');
+        return;
+      }
+      const isTrimmed = Boolean(trimStart && trimEnd);
+      if (isTrimmed) {
+        const sSec = parseTsSeconds(trimStart);
+        const eSec = parseTsSeconds(trimEnd);
+        if (Number.isNaN(sSec) || Number.isNaN(eSec) || eSec <= sSec) {
+          showError('Invalid trim range: End must be greater than Start (e.g. 00:05 to 00:30).');
+          return;
+        }
+      }
+
+      stopActivePolling();
       startBtn.disabled = true;
       btnText.textContent = 'Starting...';
       doneCard.classList.remove('show');
@@ -1618,92 +1809,84 @@
       updateProgress(10, 'Connecting to stream...', '');
 
       try {
-        const trimStart = (document.getElementById('trim-start') ? document.getElementById('trim-start').value : '').trim();
-        const trimEnd = (document.getElementById('trim-end') ? document.getElementById('trim-end').value : '').trim();
-        const isTrimmed = Boolean(trimStart && trimEnd);
-
-        // If trimming is specified, use virtual byte-range trimmer worker
-        if (isTrimmed) {
-          const payload = { url: targetUrl, format: selectedFormat, start_time: trimStart, end_time: trimEnd };
+        // Use backend task worker for trimmed clips, IG carousels/posts, YT community posts, and Channel ZIPs (real progress + HTTP 206 + done-card)
+        const useTaskQueue = isTrimmed || ['ig_post', 'yt_post', 'yt_channel'].includes(currentDetectedType);
+        if (useTaskQueue) {
+          const payload = isTrimmed
+            ? { url: targetUrl, format: selectedFormat, start_time: trimStart, end_time: trimEnd }
+            : { url: targetUrl, format: selectedFormat };
           const res = await fetch('/download', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify(payload)
           });
-          const data = await res.json();
-          if (res.ok && data.task_id) {
+          let data = null;
+          try { data = await res.json(); } catch (_) {}
+          if (res.ok && data && data.task_id) {
             pollTask(data.task_id);
           } else {
-            const detail = Array.isArray(data.detail)
-              ? data.detail.map(e => e.msg || String(e)).join('; ')
-              : (data.detail || 'Download failed to start');
+            const rawDetail = data && (data.detail || data.error);
+            const detail = Array.isArray(rawDetail)
+              ? rawDetail.map(e => e.msg || String(e)).join('; ')
+              : (rawDetail || `Download failed to start (HTTP ${res.status})`);
             throw new Error(detail);
           }
           return;
         }
 
-        // ⚡ INSTANT CHROME DIRECT DOWNLOAD (Native browser line-rate speed)
+        // Fast stream download (reuse cached preview metadata without duplicate /info)
         btnText.textContent = 'Preparing stream...';
-        updateProgress(25, 'Verifying media stream...', '');
+        updateProgress(30, 'Verifying media stream...', '');
 
-        // Step 1: Get video title for fallback filename
-        let dlFilename = 'media';
-        try {
-          const infoRes = await fetch(`/info?url=${encodeURIComponent(targetUrl)}`);
-          if (infoRes.ok) {
-            const infoData = await infoRes.json();
-            const rawTitle = infoData.title || infoData.filename || 'media';
-            // Sanitize: keep alphanum, spaces, hyphens
-            dlFilename = rawTitle.replace(/[^\w\s\-().]/g, '').trim().slice(0, 80) || 'media';
+        let infoData = (lastPreviewUrl === targetUrl && lastPreviewData) ? lastPreviewData : null;
+        if (!infoData) {
+          const infoRes = await fetch('/info', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: targetUrl })
+          });
+          let parsedInfo = null;
+          try { parsedInfo = await infoRes.json(); } catch (_) {}
+          if (!infoRes.ok) {
+            throw new Error((parsedInfo && (parsedInfo.detail || parsedInfo.error)) || `Media lookup failed (HTTP ${infoRes.status})`);
           }
-        } catch (_) {}
+          infoData = parsedInfo;
+          lastPreviewUrl = targetUrl;
+          lastPreviewData = infoData;
+        }
 
-        // Step 2: Determine fallback extension from format & detected media type
+        const rawTitle = (infoData && (infoData.title || infoData.filename)) || 'media';
+        const dlFilename = rawTitle.replace(/[^\w\s\-().]/g, '').trim().slice(0, 80) || 'media';
+
         const bestExt = currentDetectedType === 'spotify'
           ? 'mp3'
-          : (['yt_channel', 'ig_post'].includes(currentDetectedType) ? 'zip'
-          : (currentDetectedType === 'yt_post' || currentDetectedType === 'ig_profile' || currentDetectedType === 'twitter_profile' ? 'jpg' : 'mp4'));
+          : (currentDetectedType === 'yt_profile' || currentDetectedType === 'ig_profile' || currentDetectedType === 'twitter_profile' ? 'jpg' : 'mp4');
         const extMap = {
-          mp3: 'mp3', '256k': 'mp3', '192k': 'mp3', '128k': 'mp3',
+          mp3: 'mp3', '320k': 'mp3', '256k': 'mp3', '192k': 'mp3', '128k': 'mp3',
           m4a: 'm4a', wav: 'wav',
-          '1080p': 'mp4', '720p': 'mp4', '480p': 'mp4', '360p': 'mp4', '4k': 'mp4', '8k': 'mp4',
+          '1080p': 'mp4', '720p': 'mp4', '480p': 'mp4', '360p': 'mp4', '240p': 'mp4', '144p': 'mp4', '2k': 'mp4', '1440p': 'mp4', '4k': 'mp4', '8k': 'mp4',
           thumbnail: 'jpg', avatar: 'jpg', banner: 'jpg',
           best: bestExt
         };
         const ext = extMap[selectedFormat] || bestExt;
-        let fullFilename = `${dlFilename}.${ext}`;
-
+        const fullFilename = `${dlFilename}.${ext}`;
         const streamUrl = `/stream?url=${encodeURIComponent(targetUrl)}&format=${encodeURIComponent(selectedFormat)}`;
 
-        // Step 3: Preflight HEAD verify so failed/blocked links surface real errors instead of saving error JSON
-        const headRes = await fetch(streamUrl, { method: 'HEAD' });
-        if (!headRes.ok) {
-          let errMsg = `Stream failed (HTTP ${headRes.status})`;
-          try {
-            const errRes = await fetch(streamUrl);
-            const errData = await errRes.json();
-            if (errData && errData.detail) {
-              errMsg = Array.isArray(errData.detail)
-                ? errData.detail.map(e => e.msg || String(e)).join('; ')
-                : String(errData.detail);
-            }
-          } catch (_) {}
-          throw new Error(errMsg);
+        // Populate done-card fallback immediately so mobile users can tap Save to Device if browser blocks async click
+        const saveBtn = document.getElementById('btn-save-device');
+        if (saveBtn) {
+          saveBtn.href = streamUrl;
+          saveBtn.setAttribute('download', fullFilename);
         }
+        document.getElementById('done-filename').textContent = fullFilename;
+        document.getElementById('done-size-text').textContent = (infoData && infoData.format_sizes && infoData.format_sizes[selectedFormat]) ? `${infoData.format_sizes[selectedFormat]} · Tap Save if download didn't start` : 'Stream ready · Tap Save if blocked';
+        document.getElementById('done-time-text').textContent = 'Direct Stream';
+        lastFinishedTaskId = '';
+        lastFinishedFilename = fullFilename;
 
-        const cd = headRes.headers.get('Content-Disposition') || '';
-        const utf8Match = cd.match(/filename\*=UTF-8''([^;\n]+)/i);
-        const plainMatch = cd.match(/filename="([^"]+)"/i);
-        if (utf8Match && utf8Match[1]) {
-          try { fullFilename = decodeURIComponent(utf8Match[1]); } catch (_) {}
-        } else if (plainMatch && plainMatch[1]) {
-          fullFilename = plainMatch[1];
-        }
+        btnText.textContent = 'Starting download...';
+        updateProgress(85, `Starting: ${fullFilename}`, 'Fast Stream');
 
-        btnText.textContent = 'Downloading in Chrome...';
-        updateProgress(75, `Starting: ${fullFilename}`, 'Fast Download');
-
-        // Step 4: Trigger Chrome native download with verified filename
         const dlAnchor = document.createElement('a');
         dlAnchor.href = streamUrl;
         dlAnchor.download = fullFilename;
@@ -1714,14 +1897,15 @@
         setTimeout(() => {
           stopLiveStopwatch();
           progressBox.classList.remove('show');
+          doneCard.classList.add('show');
           detectedStatus.textContent = '';
           const span = document.createElement('span');
           span.style.color = 'var(--green)';
           span.style.fontWeight = '500';
-          span.textContent = `⚡ "${fullFilename}" downloading in Chrome!`;
+          span.textContent = `⚡ "${fullFilename}" started!`;
           detectedStatus.appendChild(span);
           resetButton();
-        }, 900);
+        }, 700);
 
       } catch (err) {
         stopLiveStopwatch();
@@ -1731,25 +1915,46 @@
     }
 
     function pollTask(taskId) {
-      if (pollInterval) clearInterval(pollInterval);
-      pollInterval = setInterval(async () => {
+      stopActivePolling();
+      activeTaskId = taskId;
+      const cancelBtn = document.getElementById('btn-cancel-task');
+      if (cancelBtn) cancelBtn.style.display = 'inline-block';
+
+      let consecutiveErrors = 0;
+      const pollOnce = async () => {
+        if (!activeTaskId || activeTaskId !== taskId) return;
+        pollAbortController = new AbortController();
         try {
-          const res = await fetch(`/status/${taskId}`);
-          if (!res.ok) return;
+          const res = await fetch(`/status/${taskId}`, { signal: pollAbortController.signal });
+          if (!res.ok) {
+            if (res.status === 404) {
+              throw new Error('Download task expired on server.');
+            }
+            consecutiveErrors++;
+            if (consecutiveErrors >= 6) throw new Error(`Server status error (HTTP ${res.status})`);
+            pollTimeout = setTimeout(pollOnce, 800);
+            return;
+          }
+          consecutiveErrors = 0;
           const data = await res.json();
 
-          if (data.status === 'downloading') {
+          if (data.status === 'queued' || data.status === 'starting') {
+            document.getElementById('progress-title').textContent = 'Preparing stream...';
+            updateProgress(12, data.speed || 'Connecting...', '');
+          } else if (data.status === 'downloading') {
             document.getElementById('progress-title').textContent = data.filename || 'Downloading stream...';
+            const sizePart = (data.downloaded_str && data.total_str) ? `${data.downloaded_str} of ${data.total_str}` : (data.downloaded_str || '');
+            const metaLine = [data.speed || '', sizePart].filter(Boolean).join(' · ') || 'Downloading...';
             updateProgress(
-              data.progress,
-              `${data.speed || ''} · ${data.downloaded_str || ''} of ${data.total_str || ''}`,
+              data.progress || 0,
+              metaLine,
               data.eta ? `ETA: ${data.eta}` : ''
             );
           } else if (data.status === 'processing') {
             document.getElementById('progress-title').textContent = data.is_audio ? 'Converting audio stream...' : 'Merging high-fidelity media...';
-            updateProgress(98, 'Finishing up...', '');
+            updateProgress(Math.max(85, data.progress || 95), data.speed || 'Finishing up...', '');
           } else if (data.status === 'done') {
-            clearInterval(pollInterval);
+            stopActivePolling();
             stopLiveStopwatch();
             progressBox.classList.remove('show');
             lastFinishedFilename = data.filename;
@@ -1766,7 +1971,6 @@
             }
             doneCard.classList.add('show');
 
-            // Auto-trigger direct download to user's device/phone
             try {
               const dlAnchor = document.createElement('a');
               dlAnchor.href = `/file/${taskId}`;
@@ -1777,21 +1981,46 @@
             } catch (_) {}
 
             resetButton();
+            return;
           } else if (data.status === 'error') {
-            clearInterval(pollInterval);
+            stopActivePolling();
             stopLiveStopwatch();
             progressBox.classList.remove('show');
             showError(data.error);
             resetButton();
+            return;
           } else if (data.status === 'cancelled') {
-            clearInterval(pollInterval);
+            stopActivePolling();
             stopLiveStopwatch();
             progressBox.classList.remove('show');
             showError('Download cancelled.');
             resetButton();
+            return;
           }
-        } catch (_) {}
-      }, 350);
+          pollTimeout = setTimeout(pollOnce, 450);
+        } catch (err) {
+          if (err && err.name === 'AbortError') return;
+          if (err && /expired|status error/i.test(err.message || '')) {
+            stopActivePolling();
+            stopLiveStopwatch();
+            progressBox.classList.remove('show');
+            showError(err.message);
+            resetButton();
+            return;
+          }
+          consecutiveErrors++;
+          if (consecutiveErrors >= 8) {
+            stopActivePolling();
+            stopLiveStopwatch();
+            progressBox.classList.remove('show');
+            showError('Lost connection while monitoring download.');
+            resetButton();
+            return;
+          }
+          pollTimeout = setTimeout(pollOnce, 1000);
+        }
+      };
+      pollTimeout = setTimeout(pollOnce, 350);
     }
 
     function updateProgress(pct, speed, eta) {
@@ -1808,7 +2037,7 @@
 
     function resetForNewDownload() {
       stopLiveStopwatch();
-      if (pollInterval) clearInterval(pollInterval);
+      stopActivePolling();
       doneCard.classList.remove('show');
       progressBox.classList.remove('show');
       urlInput.value = '';
@@ -1826,18 +2055,20 @@
     }
 
     async function openFileById(taskId, filename) {
+      if (!taskId) return;
       try {
         const res = await fetch('/open-file', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ task_id: taskId, filename: filename })
         });
+        if (!res.ok) { showError('File unavailable on server'); return; }
         const d = await res.json();
-        if (d && d.is_remote && d.download_url) {
+        if (d && d.is_remote && d.download_url && d.download_url.startsWith('/')) {
           window.location.href = d.download_url;
         }
       } catch (_) {
-        if (taskId) window.location.href = `/file/${taskId}`;
+        window.location.href = `/file/${taskId}`;
       }
     }
 
@@ -1848,16 +2079,21 @@
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ task_id: taskId, filename: filename })
         });
+        if (!res.ok) return;
         const d = await res.json();
-        if (d && d.is_remote && taskId) {
-          window.location.href = `/file/${taskId}`;
+        if (d && d.is_remote) {
+          showToast('Use "Save to Device" to open in your device folder');
         }
       } catch (_) {}
     }
 
     async function openFolder() {
       try {
-        await fetch('/open-folder');
+        const res = await fetch('/open-folder');
+        const d = await res.json();
+        if (d && d.is_remote) {
+          showToast('Downloads folder action is local-PC only');
+        }
       } catch (_) {}
     }
 
@@ -1865,21 +2101,18 @@
 
     function copyTunnelUrl() {
       if (!currentPublicUrl) return;
-      navigator.clipboard.writeText(currentPublicUrl).then(() => {
-        showToast('Live public link copied to clipboard!');
-      }).catch(() => {
-        prompt('Copy public link:', currentPublicUrl);
-      });
+      copyTextSafe(currentPublicUrl, 'Live public link copied to clipboard!', 'Copy public link:');
     }
 
     function copyFinishedLink() {
-      if (!lastFinishedTaskId) return;
-      const fullUrl = `${window.location.origin}/file/${lastFinishedTaskId}`;
-      navigator.clipboard.writeText(fullUrl).then(() => {
-        showToast('Direct download link copied to clipboard!');
-      }).catch(() => {
-        prompt('Copy download link:', fullUrl);
-      });
+      const saveBtn = document.getElementById('btn-save-device');
+      const fullUrl = lastFinishedTaskId
+        ? `${window.location.origin}/file/${lastFinishedTaskId}`
+        : (saveBtn && saveBtn.getAttribute('href') && saveBtn.getAttribute('href') !== '#'
+            ? `${window.location.origin}${saveBtn.getAttribute('href')}`
+            : '');
+      if (!fullUrl) return;
+      copyTextSafe(fullUrl, 'Direct download link copied to clipboard!', 'Copy download link:');
     }
 
     function showToast(msg) {
@@ -1917,6 +2150,23 @@
               pill.style.display = 'inline-flex';
             }
           }
+        }
+      })
+      .catch(() => {});
+
+    // Sync latest Android APK label & URL dynamically from /version
+    fetch('/version')
+      .then(r => r.ok ? r.json() : null)
+      .then(v => {
+        if (v && v.version_name) {
+          const btn = document.getElementById('apk-download-btn');
+          const lbl = document.getElementById('apk-btn-label');
+          if (btn) {
+            btn.href = `/Downloadivo_v${v.version_name}.apk`;
+            btn.download = `Downloadivo_v${v.version_name}.apk`;
+            btn.title = `Download Android Mobile App (v${v.version_name})`;
+          }
+          if (lbl) lbl.textContent = `App v${v.version_name}`;
         }
       })
       .catch(() => {});

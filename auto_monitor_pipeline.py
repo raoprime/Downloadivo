@@ -22,7 +22,8 @@ BACKEND_DIR = Path(__file__).parent.resolve()
 PORT = 8899
 LOCAL_HEALTH = f"http://127.0.0.1:{PORT}/health"
 LOCAL_VERSION = f"http://127.0.0.1:{PORT}/version"
-PUBLIC_TUNNEL = "https://mazda-prints-equity-albuquerque.trycloudflare.com"
+_tunnel_file = BACKEND_DIR / "tunnel_url.txt"
+PUBLIC_TUNNEL = (_tunnel_file.read_text("utf-8").strip() if _tunnel_file.exists() else "") or "https://downloadivo.onrender.com"
 REPORT_FILE = BACKEND_DIR / "monitor_report.json"
 
 PLATFORM_TEST_URLS = {
