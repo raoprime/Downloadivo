@@ -1,10 +1,10 @@
-{
-  "api_url": "https://downloadivo.onrender.com",
-  "tunnel_url": "https://jennifer-food-appraisal-mature.trycloudflare.com",
-  "backup_urls": [
-    "https://downloadivo.onrender.com",
-    "https://jennifer-food-appraisal-mature.trycloudflare.com"
-  ],
-  "version": "6.0.9",
-  "updated_at": "2026-11-30T16:50:00Z"
+﻿{
+    "api_url":  "https://downloadivo.onrender.com",
+    "tunnel_url":  "https://evans-leasing-sensitive-ratio.trycloudflare.com",
+    "backup_urls":  [
+                        "https://downloadivo.onrender.com",
+                        "https://evans-leasing-sensitive-ratio.trycloudflare.com"
+                    ],
+    "version":  "6.0.9",
+    "updated_at":  "2026-12-01T04:35:33Z"
 }
