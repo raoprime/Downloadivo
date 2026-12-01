@@ -1,10 +1,10 @@
 ﻿{
     "api_url":  "https://downloadivo.onrender.com",
-    "tunnel_url":  "https://generated-arise-hunt-earrings.trycloudflare.com",
+    "tunnel_url":  "https://lift-lemon-wisconsin-baseball.trycloudflare.com",
     "backup_urls":  [
                         "https://downloadivo.onrender.com",
-                        "https://generated-arise-hunt-earrings.trycloudflare.com"
+                        "https://lift-lemon-wisconsin-baseball.trycloudflare.com"
                     ],
     "version":  "6.0.9",
-    "updated_at":  "2026-12-01T17:36:58Z"
+    "updated_at":  "2026-12-01T17:41:14Z"
 }
