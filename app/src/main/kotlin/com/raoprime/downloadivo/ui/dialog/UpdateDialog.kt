@@ -14,7 +14,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Download
-import androidx.compose.material.icons.filled.DownloadDone
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -35,7 +34,6 @@ import com.raoprime.downloadivo.network.UpdateManager
 import com.raoprime.downloadivo.network.UpdateState
 import com.raoprime.downloadivo.ui.theme.*
 import kotlinx.coroutines.launch
-import java.io.File
 
 @Composable
 fun UpdateDialog(
@@ -43,8 +41,9 @@ fun UpdateDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val updateState by UpdateManager.updateState.collectAsState()
-    var isStartPending by remember(updateInfo.versionCode) { mutableStateOf(false) }
+    var isOpeningMirror by remember(updateInfo.versionCode) { mutableStateOf(false) }
 
     LaunchedEffect(updateInfo.versionCode) {
         if (updateState is UpdateState.Error || updateState is UpdateState.UpToDate) {
@@ -54,13 +53,13 @@ fun UpdateDialog(
 
     Dialog(
         onDismissRequest = {
-            if (!updateInfo.forceUpdate && updateState !is UpdateState.Downloading) {
+            if (!updateInfo.forceUpdate && !isOpeningMirror) {
                 onDismiss()
             }
         },
         properties = DialogProperties(
-            dismissOnBackPress = !updateInfo.forceUpdate && updateState !is UpdateState.Downloading,
-            dismissOnClickOutside = !updateInfo.forceUpdate && updateState !is UpdateState.Downloading
+            dismissOnBackPress = !updateInfo.forceUpdate && !isOpeningMirror,
+            dismissOnClickOutside = !updateInfo.forceUpdate && !isOpeningMirror
         )
     ) {
         Surface(
@@ -184,82 +183,8 @@ fun UpdateDialog(
 
                 Spacer(modifier = Modifier.height(18.dp))
 
-                // Dynamic Action / Download Progress Section
+                // Dynamic Action Section
                 when (val state = updateState) {
-                    is UpdateState.Downloading -> {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            LinearProgressIndicator(
-                                progress = { state.progress },
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(6.dp)
-                                    .clip(RoundedCornerShape(3.dp)),
-                                color = Color.White,
-                                trackColor = Color(0xFF26262B)
-                            )
-
-                            Spacer(modifier = Modifier.height(10.dp))
-
-                            val pct = (state.progress * 100).toInt().coerceIn(0, 100)
-
-                            Text(
-                                text = "Downloading update: $pct%",
-                                fontSize = 13.sp,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold
-                            )
-                        }
-                    }
-                    is UpdateState.ReadyToInstall -> {
-                        Column(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalAlignment = Alignment.CenterHorizontally
-                        ) {
-                            Text(
-                                text = "✓ Download complete. Ready to install!",
-                                fontSize = 12.5.sp,
-                                color = Color.White,
-                                fontWeight = FontWeight.Bold
-                            )
-                            Spacer(modifier = Modifier.height(12.dp))
-                            Button(
-                                onClick = {
-                                    HapticUtil.mediumClick(context)
-                                    UpdateManager.promptInstall(context, state.apkFile)
-                                },
-                                shape = RoundedCornerShape(12.dp),
-                                colors = ButtonDefaults.buttonColors(
-                                    containerColor = Color.White,
-                                    contentColor = Color(0xFF111114)
-                                ),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .heightIn(min = 48.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.DownloadDone,
-                                        contentDescription = null,
-                                        tint = Color(0xFF111114),
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(8.dp))
-                                    Text(
-                                        text = "Install Update",
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.5.sp,
-                                        color = Color(0xFF111114)
-                                    )
-                                }
-                            }
-                        }
-                    }
                     is UpdateState.Error -> {
                         Column(
                             modifier = Modifier.fillMaxWidth(),
@@ -273,13 +198,14 @@ fun UpdateDialog(
                             )
                             Spacer(modifier = Modifier.height(10.dp))
                             Button(
-                                enabled = !isStartPending,
+                                enabled = !isOpeningMirror,
                                 onClick = {
-                                    isStartPending = true
+                                    isOpeningMirror = true
                                     HapticUtil.heavyClick(context)
-                                    UpdateManager.startBackgroundDownload(context.applicationContext, updateInfo) { apk ->
-                                        isStartPending = false
-                                        if (apk != null) UpdateManager.promptInstall(context, apk)
+                                    scope.launch {
+                                        val launched = UpdateManager.openUpdateInBrowser(context, updateInfo)
+                                        isOpeningMirror = false
+                                        if (launched) onDismiss()
                                     }
                                 },
                                 shape = RoundedCornerShape(12.dp),
@@ -291,7 +217,10 @@ fun UpdateDialog(
                                     .fillMaxWidth()
                                     .heightIn(min = 48.dp)
                             ) {
-                                Text("Retry Download", fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = if (isOpeningMirror) "Opening Download..." else "Retry Download",
+                                    fontWeight = FontWeight.Bold
+                                )
                             }
                         }
                     }
@@ -303,6 +232,7 @@ fun UpdateDialog(
                         ) {
                             if (!updateInfo.forceUpdate) {
                                 OutlinedButton(
+                                    enabled = !isOpeningMirror,
                                     onClick = onDismiss,
                                     shape = RoundedCornerShape(12.dp),
                                     colors = ButtonDefaults.outlinedButtonColors(
@@ -324,14 +254,15 @@ fun UpdateDialog(
                             }
 
                             Button(
-                                enabled = !isStartPending,
+                                enabled = !isOpeningMirror,
                                 onClick = {
-                                    isStartPending = true
+                                    isOpeningMirror = true
                                     HapticUtil.heavyClick(context)
-                                    UpdateManager.startBackgroundDownload(context.applicationContext, updateInfo) { apk ->
-                                        isStartPending = false
-                                        if (apk != null) {
-                                            UpdateManager.promptInstall(context, apk)
+                                    scope.launch {
+                                        val launched = UpdateManager.openUpdateInBrowser(context, updateInfo)
+                                        isOpeningMirror = false
+                                        if (launched && !updateInfo.forceUpdate) {
+                                            onDismiss()
                                         }
                                     }
                                 },
@@ -348,19 +279,34 @@ fun UpdateDialog(
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.Center
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Download,
-                                        contentDescription = null,
-                                        tint = Color(0xFF111114),
-                                        modifier = Modifier.size(17.dp)
-                                    )
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(
-                                        text = "Update",
-                                        fontWeight = FontWeight.Bold,
-                                        fontSize = 13.5.sp,
-                                        color = Color(0xFF111114)
-                                    )
+                                    if (isOpeningMirror) {
+                                        CircularProgressIndicator(
+                                            modifier = Modifier.size(16.dp),
+                                            color = Color(0xFF111114),
+                                            strokeWidth = 2.dp
+                                        )
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = "Opening...",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.5.sp,
+                                            color = Color(0xFF111114)
+                                        )
+                                    } else {
+                                        Icon(
+                                            imageVector = Icons.Default.Download,
+                                            contentDescription = null,
+                                            tint = Color(0xFF111114),
+                                            modifier = Modifier.size(17.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(6.dp))
+                                        Text(
+                                            text = "Update",
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = 13.5.sp,
+                                            color = Color(0xFF111114)
+                                        )
+                                    }
                                 }
                             }
                         }

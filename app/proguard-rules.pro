@@ -20,5 +20,14 @@
 -dontwarn okhttp3.**
 -dontwarn okio.**
 
-# Downloadivo Data Models
+# Downloadivo Data Models & kotlinx.serialization
+-keepattributes *Annotation*,InnerClasses
 -keep class com.raoprime.downloadivo.data.** { *; }
+-keep class com.raoprime.downloadivo.model.** { *; }
+-keepclassmembers class com.raoprime.downloadivo.model.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.raoprime.downloadivo.model.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-dontwarn kotlinx.serialization.**

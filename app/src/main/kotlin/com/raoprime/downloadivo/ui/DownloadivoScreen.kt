@@ -192,10 +192,10 @@ fun DownloadivoScreen(
         if (lastSeenVersion < BuildConfig.VERSION_CODE) {
             val savedNotes = prefs.getString("pending_update_changelog_${BuildConfig.VERSION_CODE}", "")?.trim().orEmpty()
             whatsNewNotes = savedNotes.ifBlank {
-                "- Multi-mirror in-app APK updater (auto-fallback if quick tunnel rotates)\n" +
-                    "- Forced fresh tunnel discovery & newest-version selection across endpoints\n" +
-                    "- 16x Turbo monotonic downloads with steady EWMA ETA & faststart MP4\n" +
-                    "- Fixed Library cover thumbnails with smart local video frame fallback"
+                "- Production Release build signed with dedicated Downloadivo release key\n" +
+                    "- Removed REQUEST_INSTALL_PACKAGES & auto clipboard reads for Play Protect safety\n" +
+                    "- Trusted browser-delegated update download across live mirrors\n" +
+                    "- 16x Turbo monotonic downloads with steady EWMA ETA & Library thumbnails"
             }
             showWhatsNewDialog = true
         }

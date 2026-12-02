@@ -77,7 +77,6 @@ class MainActivity : ComponentActivity() {
         }
 
         handleShareIntent(intent)
-        checkClipboardForUrl()
         targetTabName = intent.getStringExtra("select_tab")
 
         // Configure Coil to support local video thumbnail frame extraction
@@ -166,7 +165,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onResume() {
         super.onResume()
-        checkClipboardForUrl()
     }
 
     override fun onNewIntent(intent: Intent) {
