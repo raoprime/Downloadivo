@@ -136,8 +136,9 @@ fun BuiltInPlayerSheet(
         showAudioTrackSheet = false
     }
 
-    // Playback Progress & Duration
+    // Playback Progress, Buffer & Duration
     var currentPositionMs by remember(mediaUri) { mutableLongStateOf(exoPlayer.currentPosition.coerceAtLeast(0L)) }
+    var bufferedPositionMs by remember(mediaUri) { mutableLongStateOf(exoPlayer.bufferedPosition.coerceAtLeast(0L)) }
     var durationMs by remember(mediaUri, duration) { mutableLongStateOf(DownloadEngine.parseDurationToMillis(duration)) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubPositionMs by remember { mutableLongStateOf(0L) }
@@ -229,32 +230,13 @@ fun BuiltInPlayerSheet(
         }
     }
 
-    // Load or switch media URL only if not already loaded to prevent minimize resets
+    // Sync sheet overlay state whenever active playback stream changes (prepared by DownloadivoScreen)
     LaunchedEffect(mediaUri) {
         if (mediaUri.isBlank()) return@LaunchedEffect
-        try {
-            val safeUriStr = if (mediaUri.startsWith("http://") || mediaUri.startsWith("https://") || mediaUri.startsWith("content://") || mediaUri.startsWith("file://")) {
-                mediaUri
-            } else {
-                "file://$mediaUri"
-            }
-            val uri = Uri.parse(safeUriStr)
-            val currentUri = exoPlayer.currentMediaItem?.localConfiguration?.uri?.toString()
-            if (currentUri != uri.toString()) {
-                isFirstFrameRendered = false
-                playerError = null
-                isBuffering = true
-                val lowerUri = safeUriStr.lowercase()
-                val itemBuilder = MediaItem.Builder().setUri(uri)
-                if (isAudio && (lowerUri.contains(".mp3") || lowerUri.contains("stream.mp3") || lowerUri.contains("format=mp3") || lowerUri.contains("format=320k") || lowerUri.contains("format=256k") || lowerUri.contains("format=192k") || lowerUri.contains("format=128k"))) {
-                    itemBuilder.setMimeType(MimeTypes.AUDIO_MPEG)
-                }
-                val item = itemBuilder.build()
-                exoPlayer.setMediaItem(item)
-                exoPlayer.prepare()
-                exoPlayer.playWhenReady = true
-            }
-        } catch (_: Throwable) {}
+        isFirstFrameRendered = false
+        playerError = null
+        autoRetryCount = 0
+        isBuffering = exoPlayer.playbackState == Player.STATE_BUFFERING || exoPlayer.playbackState == Player.STATE_IDLE
     }
 
     // Dynamic duration update if parsed from stream
@@ -265,15 +247,19 @@ fun BuiltInPlayerSheet(
         }
     }
 
-    // Ticker for currentPosition (only ticks actively while playing or buffering to save battery)
+    // Ticker for currentPosition & bufferedPosition (only ticks actively while playing or buffering)
     LaunchedEffect(exoPlayer, isPlaying, isBuffering) {
         while (isPlaying || isBuffering) {
             val now = System.currentTimeMillis()
-            if (!isScrubbing && (now - lastSeekTimestamp > 400L)) {
+            if (!isScrubbing && (now - lastSeekTimestamp > 350L)) {
                 try {
                     val pos = exoPlayer.currentPosition
                     if (pos != currentPositionMs && pos >= 0L) {
                         currentPositionMs = pos
+                    }
+                    val buf = exoPlayer.bufferedPosition
+                    if (buf >= 0L && buf != bufferedPositionMs) {
+                        bufferedPositionMs = buf
                     }
                     val d = exoPlayer.duration
                     if (d > 0 && d != androidx.media3.common.C.TIME_UNSET && d != durationMs) {
@@ -1050,43 +1036,67 @@ fun BuiltInPlayerSheet(
             if (!isFullscreen) {
                 Spacer(modifier = Modifier.height(10.dp))
 
-                // Progress Slider
+                // Progress Slider with YouTube-style buffered track ahead of playhead
                 val totalDur = if (durationMs > 0) durationMs else if (exoPlayer.duration > 0 && exoPlayer.duration != androidx.media3.common.C.TIME_UNSET) exoPlayer.duration else 1L
                 val pos = if (isScrubbing) scrubPositionMs else currentPositionMs
                 val progressFrac = (pos.toFloat() / totalDur.toFloat()).coerceIn(0f, 1f)
+                val bufferedFrac = (bufferedPositionMs.toFloat() / totalDur.toFloat()).coerceIn(progressFrac, 1f)
 
-                Slider(
-                    value = progressFrac,
-                    onValueChange = { frac ->
-                        isScrubbing = true
-                        scrubPositionMs = (frac * totalDur).toLong()
-                    },
-                    onValueChangeFinished = {
-                        try {
-                            exoPlayer.seekTo(scrubPositionMs)
-                            currentPositionMs = scrubPositionMs
-                            lastSeekTimestamp = System.currentTimeMillis()
-                        } catch (_: Exception) {}
-                        isScrubbing = false
-                    },
+                Box(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(26.dp),
-                    thumb = {
-                        SliderDefaults.Thumb(
-                            interactionSource = remember { MutableInteractionSource() },
-                            colors = SliderDefaults.colors(
-                                thumbColor = Color.White
-                            ),
-                            thumbSize = androidx.compose.ui.unit.DpSize(14.dp, 14.dp)
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 7.dp)
+                            .height(4.dp)
+                            .clip(RoundedCornerShape(2.dp))
+                            .background(CardBorderDark)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxHeight()
+                                .fillMaxWidth(bufferedFrac)
+                                .background(Color.White.copy(alpha = 0.28f))
                         )
-                    },
-                    colors = SliderDefaults.colors(
-                        thumbColor = Color.White,
-                        activeTrackColor = Color.White,
-                        inactiveTrackColor = CardBorderDark
+                    }
+
+                    Slider(
+                        value = progressFrac,
+                        onValueChange = { frac ->
+                            isScrubbing = true
+                            scrubPositionMs = (frac * totalDur).toLong()
+                        },
+                        onValueChangeFinished = {
+                            try {
+                                exoPlayer.seekTo(scrubPositionMs)
+                                currentPositionMs = scrubPositionMs
+                                lastSeekTimestamp = System.currentTimeMillis()
+                            } catch (_: Exception) {}
+                            isScrubbing = false
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(26.dp),
+                        thumb = {
+                            SliderDefaults.Thumb(
+                                interactionSource = remember { MutableInteractionSource() },
+                                colors = SliderDefaults.colors(
+                                    thumbColor = Color.White
+                                ),
+                                thumbSize = androidx.compose.ui.unit.DpSize(14.dp, 14.dp)
+                            )
+                        },
+                        colors = SliderDefaults.colors(
+                            thumbColor = Color.White,
+                            activeTrackColor = Color.White,
+                            inactiveTrackColor = Color.Transparent
+                        )
                     )
-                )
+                }
 
                 // Timestamps & Fullscreen Toggle Row
                 Row(

@@ -86,6 +86,7 @@ import androidx.media3.datasource.DefaultHttpDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
 import coil.request.ImageRequest
@@ -192,10 +193,10 @@ fun DownloadivoScreen(
         if (lastSeenVersion < BuildConfig.VERSION_CODE) {
             val savedNotes = prefs.getString("pending_update_changelog_${BuildConfig.VERSION_CODE}", "")?.trim().orEmpty()
             whatsNewNotes = savedNotes.ifBlank {
-                "- Production Release build signed with dedicated Downloadivo release key\n" +
-                    "- Removed REQUEST_INSTALL_PACKAGES & auto clipboard reads for Play Protect safety\n" +
-                    "- Trusted browser-delegated update download across live mirrors\n" +
-                    "- 16x Turbo monotonic downloads with steady EWMA ETA & Library thumbnails"
+                "- YouTube-grade online playback via native ExoPlayer MergingMediaSource\n" +
+                    "- True HTTP 206 Byte-Range track proxy (instant start, lag-free 4K, instant seek)\n" +
+                    "- Hardware codec & direct HTTPS stream priority (H.264/VP9 over HLS)\n" +
+                    "- 15s-50s adaptive playback buffer & zero-race quality/audio track switching"
             }
             showWhatsNewDialog = true
         }
@@ -230,36 +231,27 @@ fun DownloadivoScreen(
         }
     }
 
-    LaunchedEffect(initialPlaybackUri) {
-        if (!initialPlaybackUri.isNullOrBlank()) {
-            activePlaybackUri = initialPlaybackUri
-            activePlaybackTitle = initialPlaybackTitle
-            activePlaybackIsAudio = initialPlaybackIsAudio
-            activePlaybackDuration = initialPlaybackDuration
-            isPlayerMinimized = false
-            onClearInitialPlayback()
-        }
-    }
-
     // Persistent Single ExoPlayer Instance across Miniplayer, Full Player & PiP
     val historyList by DownloadRepository.history.collectAsState()
-    val exoPlayer = remember(context) {
+    val mediaSourceFactory = remember(context) {
         val httpDataSourceFactory = DefaultHttpDataSource.Factory()
             .setUserAgent("Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36")
             .setAllowCrossProtocolRedirects(true)
-            .setConnectTimeoutMs(20000)
-            .setReadTimeoutMs(35000)
+            .setConnectTimeoutMs(12000)
+            .setReadTimeoutMs(25000)
 
         val defaultDataSourceFactory = DefaultDataSource.Factory(context, httpDataSourceFactory)
         val extractorsFactory = androidx.media3.extractor.DefaultExtractorsFactory()
-        val mediaSourceFactory = DefaultMediaSourceFactory(context, extractorsFactory).setDataSourceFactory(defaultDataSourceFactory)
+        DefaultMediaSourceFactory(context, extractorsFactory).setDataSourceFactory(defaultDataSourceFactory)
+    }
 
+    val exoPlayer = remember(context, mediaSourceFactory) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                1000,  // minBufferMs (1.0s)
-                30000, // maxBufferMs (30s)
-                300,   // bufferForPlaybackMs (300ms - ultra-responsive start for short videos/reels)
-                800    // bufferForPlaybackAfterRebufferMs (800ms)
+                15000, // minBufferMs (15s steady ahead buffer for lag-free HD/4K)
+                50000, // maxBufferMs (50s max buffer)
+                1000,  // bufferForPlaybackMs (1.0s fast startup)
+                2500   // bufferForPlaybackAfterRebufferMs (2.5s smooth stall recovery)
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -270,6 +262,61 @@ fun DownloadivoScreen(
             .setHandleAudioBecomingNoisy(true)
             .setWakeMode(androidx.media3.common.C.WAKE_MODE_NETWORK)
             .build()
+    }
+
+    var playbackLoadGen by remember { mutableIntStateOf(0) }
+
+    fun loadPlaybackUriDirect(safeUriStr: String, isAudio: Boolean, startPositionMs: Long) {
+        val uri = Uri.parse(safeUriStr)
+        val lowerUri = safeUriStr.lowercase()
+        val itemBuilder = MediaItem.Builder().setUri(uri)
+        if (isAudio && (lowerUri.contains(".mp3") || lowerUri.contains("stream.mp3") || lowerUri.contains("format=mp3") || lowerUri.contains("format=320k") || lowerUri.contains("format=256k") || lowerUri.contains("format=192k") || lowerUri.contains("format=128k"))) {
+            itemBuilder.setMimeType(MimeTypes.AUDIO_MPEG)
+        }
+        val source = mediaSourceFactory.createMediaSource(itemBuilder.build())
+        exoPlayer.setMediaSource(source, startPositionMs.coerceAtLeast(0L))
+        exoPlayer.prepare()
+        exoPlayer.playWhenReady = true
+    }
+
+    fun loadOnlinePlayback(
+        originalUrl: String,
+        quality: String,
+        audioLang: String,
+        fallbackUriStr: String,
+        isAudio: Boolean,
+        startPositionMs: Long
+    ) {
+        val reqGen = ++playbackLoadGen
+        coroutineScope.launch {
+            val sources = DownloadEngine.fetchPlaybackSources(originalUrl, quality, audioLang)
+            if (reqGen != playbackLoadGen) return@launch
+            try {
+                if (sources != null && sources.mode == "merging" && sources.videoUrl.isNotBlank() && sources.audioUrl.isNotBlank()) {
+                    val vItem = MediaItem.Builder()
+                        .setUri(sources.videoUrl)
+                        .apply { if (sources.videoMime.isNotBlank()) setMimeType(sources.videoMime) }
+                        .build()
+                    val aItem = MediaItem.Builder()
+                        .setUri(sources.audioUrl)
+                        .apply { if (sources.audioMime.isNotBlank()) setMimeType(sources.audioMime) }
+                        .build()
+                    val vSrc = mediaSourceFactory.createMediaSource(vItem)
+                    val aSrc = mediaSourceFactory.createMediaSource(aItem)
+                    val mergedSource = MergingMediaSource(true, true, vSrc, aSrc)
+                    exoPlayer.setMediaSource(mergedSource, startPositionMs.coerceAtLeast(0L))
+                    exoPlayer.prepare()
+                    exoPlayer.playWhenReady = true
+                } else {
+                    val resolvedUri = sources?.videoUrl?.takeIf { it.isNotBlank() } ?: fallbackUriStr
+                    loadPlaybackUriDirect(resolvedUri, isAudio, startPositionMs)
+                }
+            } catch (_: Exception) {
+                if (reqGen == playbackLoadGen) {
+                    try { loadPlaybackUriDirect(fallbackUriStr, isAudio, startPositionMs) } catch (_: Exception) {}
+                }
+            }
+        }
     }
 
     fun playMedia(
@@ -288,19 +335,24 @@ fun DownloadivoScreen(
         } else {
             "file://$uriStr"
         }
+        val effectiveQuality = if (!isAudio && initialQuality == "best" && qualities.contains("1080p")) "1080p" else initialQuality
+        val isOnlineHttp = safeUriStr.startsWith("http://") || safeUriStr.startsWith("https://")
         try {
             exoPlayer.stop()
             exoPlayer.clearMediaItems()
-            val uri = Uri.parse(safeUriStr)
-            val lowerUri = safeUriStr.lowercase()
-            val itemBuilder = MediaItem.Builder().setUri(uri)
-            if (isAudio && (lowerUri.contains(".mp3") || lowerUri.contains("stream.mp3") || lowerUri.contains("format=mp3") || lowerUri.contains("format=320k") || lowerUri.contains("format=256k") || lowerUri.contains("format=192k") || lowerUri.contains("format=128k"))) {
-                itemBuilder.setMimeType(MimeTypes.AUDIO_MPEG)
+            if (isOnlineHttp && originalUrl.startsWith("http")) {
+                loadOnlinePlayback(
+                    originalUrl = originalUrl,
+                    quality = effectiveQuality.ifBlank { "best" },
+                    audioLang = activePlaybackCurrentAudioTrack,
+                    fallbackUriStr = safeUriStr,
+                    isAudio = isAudio,
+                    startPositionMs = 0L
+                )
+            } else {
+                playbackLoadGen++
+                loadPlaybackUriDirect(safeUriStr, isAudio, 0L)
             }
-            val item = itemBuilder.build()
-            exoPlayer.setMediaItem(item)
-            exoPlayer.prepare()
-            exoPlayer.playWhenReady = true
         } catch (_: Exception) {}
 
         activePlaybackUri = safeUriStr
@@ -312,9 +364,21 @@ fun DownloadivoScreen(
         activePlaybackIsAudio = isAudio
         activePlaybackDuration = duration
         activePlaybackQualities = qualities
-        activePlaybackCurrentQuality = initialQuality
+        activePlaybackCurrentQuality = effectiveQuality
         isPlayerMinimized = false
         isPlayerFullscreen = false
+    }
+
+    LaunchedEffect(initialPlaybackUri) {
+        if (!initialPlaybackUri.isNullOrBlank()) {
+            playMedia(
+                uriStr = initialPlaybackUri,
+                title = initialPlaybackTitle,
+                isAudio = initialPlaybackIsAudio,
+                duration = initialPlaybackDuration
+            )
+            onClearInitialPlayback()
+        }
     }
 
     val playNextFromHistory: () -> Unit = {
@@ -1074,34 +1138,40 @@ fun DownloadivoScreen(
                             activePlaybackCurrentQuality = newQuality
                             if (activePlaybackOriginalUrl.isNotBlank()) {
                                 val resumePos = try { exoPlayer.currentPosition.coerceAtLeast(0L) } catch (_: Exception) { 0L }
-                                activePlaybackUri = DownloadEngine.getStreamUrl(
+                                val fallbackUrl = DownloadEngine.getStreamUrl(
                                     activePlaybackOriginalUrl,
                                     newQuality,
                                     activePlaybackCurrentAudioTrack
                                 )
-                                if (resumePos > 0L) {
-                                    coroutineScope.launch {
-                                        delay(300)
-                                        try { exoPlayer.seekTo(resumePos) } catch (_: Exception) {}
-                                    }
-                                }
+                                activePlaybackUri = fallbackUrl
+                                loadOnlinePlayback(
+                                    originalUrl = activePlaybackOriginalUrl,
+                                    quality = newQuality,
+                                    audioLang = activePlaybackCurrentAudioTrack,
+                                    fallbackUriStr = fallbackUrl,
+                                    isAudio = activePlaybackIsAudio,
+                                    startPositionMs = resumePos
+                                )
                             }
                         },
                         onAudioTrackSelected = { newAudio ->
                             activePlaybackCurrentAudioTrack = newAudio
                             if (activePlaybackOriginalUrl.isNotBlank()) {
                                 val resumePos = try { exoPlayer.currentPosition.coerceAtLeast(0L) } catch (_: Exception) { 0L }
-                                activePlaybackUri = DownloadEngine.getStreamUrl(
+                                val fallbackUrl = DownloadEngine.getStreamUrl(
                                     activePlaybackOriginalUrl,
                                     activePlaybackCurrentQuality,
                                     newAudio
                                 )
-                                if (resumePos > 0L) {
-                                    coroutineScope.launch {
-                                        delay(300)
-                                        try { exoPlayer.seekTo(resumePos) } catch (_: Exception) {}
-                                    }
-                                }
+                                activePlaybackUri = fallbackUrl
+                                loadOnlinePlayback(
+                                    originalUrl = activePlaybackOriginalUrl,
+                                    quality = activePlaybackCurrentQuality.ifBlank { "best" },
+                                    audioLang = newAudio,
+                                    fallbackUriStr = fallbackUrl,
+                                    isAudio = activePlaybackIsAudio,
+                                    startPositionMs = resumePos
+                                )
                             } else {
                                 Toast.makeText(context, "Audio track switching is only available for online streams", Toast.LENGTH_SHORT).show()
                             }

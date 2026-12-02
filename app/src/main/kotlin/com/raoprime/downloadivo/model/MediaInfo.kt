@@ -43,6 +43,19 @@ data class AppUpdateInfo(
 )
 
 @Serializable
+data class PlaybackSources(
+    val mode: String = "progressive",
+    val videoUrl: String = "",
+    val audioUrl: String = "",
+    val videoMime: String = "video/mp4",
+    val audioMime: String = "audio/mp4",
+    val videoHeight: Int = 0,
+    val videoCodec: String = "",
+    val durationSec: Long = 0L,
+    val fallbackUrl: String = ""
+)
+
+@Serializable
 data class MediaInfo(
     val title: String = "",
     val author: String = "",

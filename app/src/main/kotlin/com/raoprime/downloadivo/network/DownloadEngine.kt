@@ -572,6 +572,57 @@ object DownloadEngine {
         return "$baseUrl/$endpoint?url=$encodedUrl&format=$encodedFmt$audioQuery$onlineQuery"
     }
 
+    suspend fun fetchPlaybackSources(
+        targetUrl: String,
+        format: String = "best",
+        audioLang: String? = null
+    ): com.raoprime.downloadivo.model.PlaybackSources? = withContext(Dispatchers.IO) {
+        val cleanUrl = normalizeMediaUrl(targetUrl)
+        val encodedUrl = URLEncoder.encode(cleanUrl, "UTF-8")
+        val encodedFmt = URLEncoder.encode(format.trim().ifBlank { "best" }, "UTF-8")
+        val audioQuery = if (!audioLang.isNullOrBlank()) "&audio_lang=" + URLEncoder.encode(audioLang.trim(), "UTF-8") else ""
+
+        val candidates = getCandidateBaseUrls()
+        for (candidate in candidates) {
+            val base = candidate.trimEnd('/')
+            try {
+                val req = Request.Builder()
+                    .url("$base/playback-sources?url=$encodedUrl&format=$encodedFmt$audioQuery")
+                    .header("User-Agent", "Downloadivo-Android/${BuildConfig.VERSION_NAME}")
+                    .get()
+                    .build()
+                apiClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) {
+                        val raw = resp.body?.string()
+                        if (!raw.isNullOrBlank()) {
+                            val j = JSONObject(raw)
+                            fun absUrl(u: String): String = when {
+                                u.isBlank() -> ""
+                                u.startsWith("http://") || u.startsWith("https://") -> u
+                                u.startsWith("/") -> "$base$u"
+                                else -> "$base/$u"
+                            }
+                            activeBaseUrl = base
+                            directStreamBaseUrl = base
+                            return@withContext com.raoprime.downloadivo.model.PlaybackSources(
+                                mode = j.optString("mode", "progressive"),
+                                videoUrl = absUrl(j.optString("video_url", "")),
+                                audioUrl = absUrl(j.optString("audio_url", "")),
+                                videoMime = j.optString("video_mime", "video/mp4"),
+                                audioMime = j.optString("audio_mime", "audio/mp4"),
+                                videoHeight = j.optInt("video_height", 0),
+                                videoCodec = j.optString("video_codec", ""),
+                                durationSec = j.optLong("duration_sec", 0L),
+                                fallbackUrl = absUrl(j.optString("fallback_url", ""))
+                            )
+                        }
+                    }
+                }
+            } catch (_: Exception) {}
+        }
+        null
+    }
+
     fun parseDurationToMillis(durationStr: String?): Long {
         if (durationStr.isNullOrBlank()) return 0L
         val parts = durationStr.trim().split(":").mapNotNull { it.toLongOrNull() }

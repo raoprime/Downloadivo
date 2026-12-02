@@ -20,12 +20,15 @@ android {
     applicationId = "com.raoprime.downloadivo"
     minSdk = 26
     targetSdk = 36
-    versionCode = 611
-    versionName = "6.1.1"
+    versionCode = 620
+    versionName = "6.2.0"
   }
 
   signingConfigs {
     create("release") {
+      enableV1Signing = true
+      enableV2Signing = true
+      enableV3Signing = true
       val storePath = keystoreProps.getProperty("storeFile")
       if (!storePath.isNullOrBlank() && file(storePath).exists()) {
         storeFile = file(storePath)
