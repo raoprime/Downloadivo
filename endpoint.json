@@ -1,10 +1,10 @@
 ﻿{
     "api_url":  "https://downloadivo.onrender.com",
-    "tunnel_url":  "https://cigarette-cottages-skilled-favors.trycloudflare.com",
+    "tunnel_url":  "https://waves-literacy-inserted-brussels.trycloudflare.com",
     "backup_urls":  [
                         "https://downloadivo.onrender.com",
-                        "https://cigarette-cottages-skilled-favors.trycloudflare.com"
+                        "https://waves-literacy-inserted-brussels.trycloudflare.com"
                     ],
-    "version":  "6.1.0",
-    "updated_at":  "2026-12-02T12:25:00Z"
+    "version":  "6.1.1",
+    "updated_at":  "2026-12-02T16:10:00Z"
 }

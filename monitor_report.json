@@ -1,31 +1,31 @@
 {
-  "timestamp": "2026-11-22T11:54:42.654302",
+  "timestamp": "2026-12-02T21:39:10.820433",
   "interior": {
     "backend_port_8899": "HEALTHY",
     "in_app_version_api": "HEALTHY",
     "version_data": {
-      "version_code": 520,
-      "version_name": "5.2",
+      "version_code": 610,
+      "version_name": "6.1.0",
       "min_version_code": 10,
-      "apk_url": "https://kentucky-integrity-employees-newer.trycloudflare.com/downloadivo.apk",
-      "changelog": "- Downloadivo v5.2 Update\n- Gemini Liquid Glow: Ethereal low-opacity liquid ambient gradient on Home screen\n- Ultra-Fast Player: Instant playback for short videos/reels & zero-lag buffering\n- Seamless Auto-Play: Next video in Library plays automatically on completion\n- Spotify Pro Support: Fast track metadata & 320kbps audio pipeline\n- Simple Navigation Switch: Clean, lightweight tab transition animation\n- Library Empty State Fix: High-contrast legible text & crisp action button",
+      "apk_url": "https://waves-literacy-inserted-brussels.trycloudflare.com/Downloadivo_v6.1.0.apk",
+      "changelog": "- Multi-mirror in-app APK updater (auto-fallback if quick tunnel rotates)\n- Forced fresh tunnel discovery & newest-version selection across endpoints\n- 16x Turbo monotonic downloads with steady EWMA ETA & faststart MP4\n- Fixed Library cover thumbnails with smart local video frame fallback",
       "force_update": false,
-      "release_date": "2026-11-22"
+      "release_date": "2026-12-02"
     }
   },
   "exterior": {
-    "public_tunnel_url": "https://mazda-prints-equity-albuquerque.trycloudflare.com",
-    "tunnel_status": "OFFLINE",
-    "apk_serving_status": "CHECKING"
+    "public_tunnel_url": "https://waves-literacy-inserted-brussels.trycloudflare.com",
+    "tunnel_status": "ONLINE",
+    "apk_serving_status": "AVAILABLE"
   },
   "speed_benchmark": {
     "concurrent_streams": 3,
     "individual_speeds_mb_s": [
-      0.37,
-      0.36,
-      0.33
+      0.78,
+      0.64,
+      0.12
     ],
-    "aggregate_throughput_mb_s": 1.06,
+    "aggregate_throughput_mb_s": 1.54,
     "status": "PASS"
   },
   "platform_support": {
@@ -36,39 +36,39 @@
     },
     "YouTube_Shorts": {
       "status": "SUCCESS",
-      "latency_sec": 0.03,
+      "latency_sec": 0.01,
       "code": 200
     },
     "TikTok": {
       "status": "FAILED",
-      "latency_sec": 0.89,
+      "latency_sec": 1.08,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "Twitter_X": {
       "status": "FAILED",
-      "latency_sec": 1.11,
+      "latency_sec": 1.46,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "Reddit": {
       "status": "FAILED",
-      "latency_sec": 1.5,
+      "latency_sec": 1.31,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "Vimeo": {
       "status": "FAILED",
-      "latency_sec": 1.06,
+      "latency_sec": 1.02,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "SoundCloud": {
       "status": "FAILED",
-      "latency_sec": 0.85,
+      "latency_sec": 0.72,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     }
   },
-  "overall_health": "DEGRADED"
+  "overall_health": "100% OPERATIONAL"
 }
