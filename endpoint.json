@@ -1,10 +1,10 @@
 ﻿{
     "api_url":  "https://downloadivo.onrender.com",
-    "tunnel_url":  "https://lift-lemon-wisconsin-baseball.trycloudflare.com",
+    "tunnel_url":  "https://cigarette-cottages-skilled-favors.trycloudflare.com",
     "backup_urls":  [
                         "https://downloadivo.onrender.com",
-                        "https://lift-lemon-wisconsin-baseball.trycloudflare.com"
+                        "https://cigarette-cottages-skilled-favors.trycloudflare.com"
                     ],
-    "version":  "6.0.9",
-    "updated_at":  "2026-12-01T17:41:14Z"
+    "version":  "6.1.0",
+    "updated_at":  "2026-12-02T12:25:00Z"
 }

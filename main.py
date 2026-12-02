@@ -517,7 +517,7 @@ def _cleanup_old_files_daemon():
                 try:
                     req = urllib.request.Request(
                         "https://downloadivo.onrender.com/health",
-                        headers={"User-Agent": "Downloadivo-KeepAlive/6.0.9"}
+                        headers={"User-Agent": "Downloadivo-KeepAlive/6.1.0"}
                     )
                     with urllib.request.urlopen(req, timeout=10):
                         pass
@@ -571,7 +571,7 @@ def _cleanup_old_files_daemon():
 _cleaner_thread = threading.Thread(target=_cleanup_old_files_daemon, daemon=True, name="storage_cleaner")
 _cleaner_thread.start()
 
-app = FastAPI(title="Downloadivo Multi-Engine", version="6.0.9")
+app = FastAPI(title="Downloadivo Multi-Engine", version="6.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -2511,7 +2511,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Downloadivo",
-        "version": "6.0.9",
+        "version": "6.1.0",
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -2583,20 +2583,20 @@ def test_no_resume_file(request: Request):
 @app.api_route("/api/version", methods=["GET", "HEAD"])
 def get_app_version():
     tunnel_url = _get_public_tunnel_url()
-    apk_url = f"{tunnel_url}/Downloadivo_v6.0.9.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.0.9.apk"
+    apk_url = f"{tunnel_url}/Downloadivo_v6.1.0.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.1.0.apk"
     return {
-        "version_code": 609,
-        "version_name": "6.0.9",
+        "version_code": 610,
+        "version_name": "6.1.0",
         "min_version_code": 10,
         "apk_url": apk_url,
         "changelog": (
-            "- Strictly monotonic download progress (eliminates 60% -> 20% drops)\n"
-            "- Smooth EWMA speed & steady realistic ETA timer (no wild jumps)\n"
-            "- Fixed Library thumbnails to show exact cover art with smart video frame fallback\n"
-            "- Faster m4a + faststart MP4 server merge pipeline"
+            "- Multi-mirror in-app APK updater (auto-fallback if quick tunnel rotates)\n"
+            "- Forced fresh tunnel discovery & newest-version selection across endpoints\n"
+            "- 16x Turbo monotonic downloads with steady EWMA ETA & faststart MP4\n"
+            "- Fixed Library cover thumbnails with smart local video frame fallback"
         ),
         "force_update": False,
-        "release_date": "2026-11-30",
+        "release_date": "2026-12-02",
     }
 
 
@@ -2685,6 +2685,8 @@ def _serve_file_with_range(
     return StreamingResponse(iter_file_slice(), status_code=status_code, media_type=media_type, headers=headers)
 
 
+@app.api_route("/Downloadivo_v6.1.0.apk", methods=["GET", "HEAD"])
+@app.api_route("/downloadivo-v6.1.0.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.9.apk", methods=["GET", "HEAD"])
 @app.api_route("/downloadivo-v6.0.9.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.0.8.apk", methods=["GET", "HEAD"])
@@ -2719,6 +2721,8 @@ def _serve_file_with_range(
 @app.api_route("/downloadivo-v5.0.0.apk", methods=["GET", "HEAD"])
 def download_app_apk(request: Request):
     apk_paths = [
+        Path(__file__).parent / "Downloadivo_v6.1.0.apk",
+        ASSETS_DIR / "Downloadivo_v6.1.0.apk",
         Path(__file__).parent / "Downloadivo_v6.0.9.apk",
         ASSETS_DIR / "Downloadivo_v6.0.9.apk",
         Path(__file__).parent / "Downloadivo_v6.0.8.apk",
@@ -2739,7 +2743,7 @@ def download_app_apk(request: Request):
         if p.exists() and p.stat().st_size > 1_000_000:
             return _serve_file_with_range(
                 p,
-                "Downloadivo_v6.0.9.apk",
+                "Downloadivo_v6.1.0.apk",
                 "application/vnd.android.package-archive",
                 request,
                 extra_headers={
