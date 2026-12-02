@@ -16,6 +16,7 @@ import ipaddress
 import json
 import os
 import re
+import secrets
 import shutil
 import socket
 import subprocess
@@ -27,6 +28,7 @@ import urllib.request
 import uuid
 import webbrowser
 import zipfile
+from collections import OrderedDict
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -517,7 +519,7 @@ def _cleanup_old_files_daemon():
                 try:
                     req = urllib.request.Request(
                         "https://downloadivo.onrender.com/health",
-                        headers={"User-Agent": "Downloadivo-KeepAlive/6.1.1"}
+                        headers={"User-Agent": "Downloadivo-KeepAlive/6.2.0"}
                     )
                     with urllib.request.urlopen(req, timeout=10):
                         pass
@@ -571,7 +573,7 @@ def _cleanup_old_files_daemon():
 _cleaner_thread = threading.Thread(target=_cleanup_old_files_daemon, daemon=True, name="storage_cleaner")
 _cleaner_thread.start()
 
-app = FastAPI(title="Downloadivo Multi-Engine", version="6.1.1")
+app = FastAPI(title="Downloadivo Multi-Engine", version="6.2.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -2511,7 +2513,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Downloadivo",
-        "version": "6.1.1",
+        "version": "6.2.0",
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -2583,17 +2585,17 @@ def test_no_resume_file(request: Request):
 @app.api_route("/api/version", methods=["GET", "HEAD"])
 def get_app_version():
     tunnel_url = _get_public_tunnel_url()
-    apk_url = f"{tunnel_url}/Downloadivo_v6.1.1.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.1.1.apk"
+    apk_url = f"{tunnel_url}/Downloadivo_v6.2.0.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.2.0.apk"
     return {
-        "version_code": 611,
-        "version_name": "6.1.1",
+        "version_code": 620,
+        "version_name": "6.2.0",
         "min_version_code": 10,
         "apk_url": apk_url,
         "changelog": (
-            "- Production Release build signed with dedicated Downloadivo release key\n"
-            "- Removed REQUEST_INSTALL_PACKAGES & auto clipboard reads for Play Protect safety\n"
-            "- Trusted browser-delegated update download across live mirrors\n"
-            "- 16x Turbo monotonic downloads with steady EWMA ETA & Library thumbnails"
+            "- YouTube-grade online playback via native ExoPlayer MergingMediaSource\n"
+            "- True HTTP 206 Byte-Range track proxy (instant start, lag-free 4K, instant seek)\n"
+            "- Hardware codec & direct HTTPS stream priority (H.264/VP9 over HLS)\n"
+            "- 15s-50s adaptive playback buffer & zero-race quality/audio track switching"
         ),
         "force_update": False,
         "release_date": "2026-12-02",
@@ -2685,6 +2687,8 @@ def _serve_file_with_range(
     return StreamingResponse(iter_file_slice(), status_code=status_code, media_type=media_type, headers=headers)
 
 
+@app.api_route("/Downloadivo_v6.2.0.apk", methods=["GET", "HEAD"])
+@app.api_route("/downloadivo-v6.2.0.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.1.1.apk", methods=["GET", "HEAD"])
 @app.api_route("/downloadivo-v6.1.1.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.1.0.apk", methods=["GET", "HEAD"])
@@ -2723,6 +2727,8 @@ def _serve_file_with_range(
 @app.api_route("/downloadivo-v5.0.0.apk", methods=["GET", "HEAD"])
 def download_app_apk(request: Request):
     apk_paths = [
+        Path(__file__).parent / "Downloadivo_v6.2.0.apk",
+        ASSETS_DIR / "Downloadivo_v6.2.0.apk",
         Path(__file__).parent / "Downloadivo_v6.1.1.apk",
         ASSETS_DIR / "Downloadivo_v6.1.1.apk",
         Path(__file__).parent / "Downloadivo_v6.1.0.apk",
@@ -2747,7 +2753,7 @@ def download_app_apk(request: Request):
         if p.exists() and p.stat().st_size > 1_000_000:
             return _serve_file_with_range(
                 p,
-                "Downloadivo_v6.1.1.apk",
+                "Downloadivo_v6.2.0.apk",
                 "application/vnd.android.package-archive",
                 request,
                 extra_headers={
@@ -3290,6 +3296,377 @@ def _stream_image_or_bytes(data_bytes: bytes, filename: str, ext: str, media_typ
     return Response(content=data_bytes, status_code=200, media_type=media_type, headers=headers)
 
 
+# Pooled upstream session & short-lived track tokens for zero-ffmpeg ExoPlayer MergingMediaSource streaming
+import requests as _req_lib
+from requests.adapters import HTTPAdapter as _HTTPAdapter
+
+_UPSTREAM_SESSION = _req_lib.Session()
+_UPSTREAM_ADAPTER = _HTTPAdapter(pool_connections=32, pool_maxsize=64)
+_UPSTREAM_SESSION.mount("https://", _UPSTREAM_ADAPTER)
+_UPSTREAM_SESSION.mount("http://", _UPSTREAM_ADAPTER)
+
+_STREAM_TOKENS: "OrderedDict[str, dict]" = OrderedDict()
+_STREAM_TOKEN_LOCK = threading.Lock()
+_STREAM_TOKEN_TTL = 21600.0  # 6 hours
+
+
+def _is_direct_http_fmt(f: dict) -> bool:
+    url_s = (f.get("url") or "").lower()
+    proto = (f.get("protocol") or "").lower()
+    if not url_s or not (url_s.startswith("https://") or url_s.startswith("http://")):
+        return False
+    if proto and proto not in ("https", "http"):
+        return False
+    if ".m3u8" in url_s or "/manifest/hls" in url_s or "/hls_playlist" in url_s:
+        return False
+    return True
+
+
+def _codec_compat_rank(vcodec: str) -> int:
+    vc = (vcodec or "").lower()
+    if "avc" in vc or "h264" in vc:
+        return 3
+    if "vp9" in vc or "vp09" in vc:
+        return 2
+    if "av01" in vc or "av1" in vc:
+        return 1
+    return 0
+
+
+def _v_playback_score(f: dict) -> tuple:
+    h = f.get("height") or 0
+    is_direct = 1 if _is_direct_http_fmt(f) else 0
+    codec_rank = _codec_compat_rank(f.get("vcodec") or "")
+    tbr = f.get("tbr") or 0
+    return (h, is_direct, codec_rank, tbr)
+
+
+def _select_playback_streams(
+    formats: list,
+    fmt_lower: str,
+    audio_lang: Optional[str],
+    is_youtube: bool,
+    is_online_play: bool,
+    allow_ffmpeg: bool = True,
+) -> tuple:
+    video_fmts = sorted([f for f in formats if f.get("vcodec") != "none" and f.get("url")], key=_v_playback_score)
+    audio_fmts = sorted(
+        [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none" and f.get("url")],
+        key=lambda x: (1 if _is_direct_http_fmt(x) else 0, x.get("abr") or x.get("tbr") or 0),
+    )
+    if not audio_fmts:
+        audio_fmts = sorted(
+            [f for f in formats if f.get("acodec") != "none" and f.get("url")],
+            key=lambda x: (1 if _is_direct_http_fmt(x) else 0, x.get("abr") or x.get("tbr") or 0),
+        )
+    prog = sorted(
+        [f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("url")],
+        key=lambda x: (1 if _is_direct_http_fmt(x) else 0, x.get("height") or 0, x.get("tbr") or 0),
+    )
+
+    max_dash_h = (video_fmts[-1].get("height") or 0) if video_fmts else 0
+    max_prog_h = (prog[-1].get("height") or 0) if prog else 0
+
+    chosen_prog_fmt = None
+    if prog:
+        if fmt_lower in ("720p", "720"):
+            m = [f for f in prog if (f.get("height") or 0) == 720]
+            if m:
+                chosen_prog_fmt = m[-1]
+        elif fmt_lower in ("480p", "480"):
+            m = [f for f in prog if (f.get("height") or 0) == 480]
+            if m:
+                chosen_prog_fmt = m[-1]
+        elif fmt_lower in ("360p", "360"):
+            m = [f for f in prog if (f.get("height") or 0) == 360]
+            if m:
+                chosen_prog_fmt = m[-1]
+        elif fmt_lower in ("240p", "240"):
+            m = [f for f in prog if (f.get("height") or 0) <= 240]
+            if m:
+                chosen_prog_fmt = m[-1]
+        elif fmt_lower in ("144p", "144"):
+            m = [f for f in prog if (f.get("height") or 0) <= 144]
+            if m:
+                chosen_prog_fmt = m[-1]
+
+    is_best_req = fmt_lower in ("best", "stream", "auto", "default", "")
+    if not is_youtube and prog and is_best_req and not (max_dash_h > max_prog_h):
+        chosen_prog_fmt = prog[-1]
+    elif is_best_req and prog and max_prog_h >= max_dash_h:
+        chosen_prog_fmt = prog[-1]
+
+    chosen_a_fmt = None
+    if audio_lang:
+        al_clean = audio_lang.lower().strip()
+        for f in audio_fmts:
+            if al_clean == (f.get("language") or "").lower() or al_clean in (f.get("format_note") or "").lower():
+                chosen_a_fmt = f
+                break
+    if not chosen_a_fmt:
+        orig_audio = [f for f in audio_fmts if "original" in (f.get("format_note") or "").lower()]
+        pool_a = orig_audio or audio_fmts
+        direct_m4a = [f for f in pool_a if _is_direct_http_fmt(f) and ("mp4a" in (f.get("acodec") or "") or f.get("ext") == "m4a")]
+        m4a_audio = direct_m4a or [f for f in pool_a if "mp4a" in (f.get("acodec") or "") or f.get("ext") == "m4a"]
+        chosen_a_fmt = m4a_audio[-1] if m4a_audio else (pool_a[-1] if pool_a else None)
+
+    use_ffmpeg_mux = False
+    chosen_v_fmt = None
+    if video_fmts and chosen_a_fmt and allow_ffmpeg and not chosen_prog_fmt:
+        use_ffmpeg_mux = True
+        cap_map = {
+            "8k": 4320, "4320p": 4320, "4320": 4320,
+            "4k": 2160, "2160p": 2160, "2160": 2160,
+            "2k": 1440, "1440p": 1440, "1440": 1440,
+            "1080p": 1080, "1080": 1080,
+            "720p": 720, "720": 720,
+            "480p": 480, "480": 480,
+            "360p": 360, "360": 360,
+            "240p": 240, "240": 240,
+            "144p": 144, "144": 144,
+        }
+        if fmt_lower in cap_map:
+            cap_h = cap_map[fmt_lower]
+            matches = [f for f in video_fmts if (f.get("height") or 0) <= cap_h]
+            chosen_v_fmt = matches[-1] if matches else video_fmts[0]
+        elif is_online_play and is_youtube and is_best_req:
+            # Default online playback on YouTube to crisp 1080p H.264/VP9 for instant lag-free start
+            matches = [f for f in video_fmts if (f.get("height") or 0) <= 1080]
+            chosen_v_fmt = matches[-1] if matches else video_fmts[-1]
+        else:
+            chosen_v_fmt = video_fmts[-1]
+
+    if not use_ffmpeg_mux and not chosen_prog_fmt:
+        if prog:
+            chosen_prog_fmt = prog[-1]
+        elif video_fmts:
+            chosen_v_fmt = video_fmts[-1]
+            use_ffmpeg_mux = bool(allow_ffmpeg and chosen_a_fmt)
+
+    return chosen_prog_fmt, chosen_v_fmt, chosen_a_fmt, use_ffmpeg_mux
+
+
+def _register_stream_token(fmt_dict: dict, mime_type: str) -> str:
+    tok = secrets.token_urlsafe(24)
+    now = time.time()
+    entry = {
+        "url": fmt_dict["url"],
+        "headers": dict(fmt_dict.get("http_headers") or {"User-Agent": _get_random_user_agent()}),
+        "mime": mime_type,
+        "created_at": now,
+    }
+    with _STREAM_TOKEN_LOCK:
+        expired = [k for k, v in _STREAM_TOKENS.items() if now - v["created_at"] > _STREAM_TOKEN_TTL]
+        for k in expired:
+            _STREAM_TOKENS.pop(k, None)
+        while len(_STREAM_TOKENS) >= 400:
+            _STREAM_TOKENS.popitem(last=False)
+        _STREAM_TOKENS[tok] = entry
+    return tok
+
+
+@app.get("/playback-sources")
+def get_playback_sources(url: str, format: Optional[str] = None, audio_lang: Optional[str] = None, request: Request = None):
+    """Returns separate HTTP-206 seekable video/audio track URLs for native ExoPlayer MergingMediaSource."""
+    is_remote = _is_remote_request(request)
+    if request:
+        client_ip = _get_real_client_ip(request)
+        if not _check_rate_limit(client_ip):
+            raise HTTPException(status_code=429, detail="Rate limit exceeded.")
+
+    extracted = _extract_urls(url)
+    raw_target = extracted[0] if extracted else url.strip()
+    if not raw_target or not _is_ssrf_safe_url(raw_target, is_remote):
+        raise HTTPException(status_code=400, detail="Restricted target URL: Private network access not allowed.")
+    target_url = _normalize_media_url(raw_target)
+    if not target_url or not _is_ssrf_safe_url(target_url, is_remote):
+        raise HTTPException(status_code=400, detail="Restricted target URL: Private network access not allowed.")
+
+    fmt_lower = (format or "best").lower()
+    t_lower = target_url.lower()
+    extract_target = target_url
+    if "spotify.com" in t_lower:
+        sp_meta = _fetch_spotify_metadata(target_url)
+        extract_target = sp_meta["yt_query"]
+        if fmt_lower == "best":
+            fmt_lower = "mp3"
+
+    info = _get_cached_info(extract_target, require_formats=True) or _get_cached_info(url, require_formats=True)
+    if not info:
+        try:
+            with yt_dlp.YoutubeDL(_info_ydl_opts()) as ydl:
+                info = ydl.extract_info(extract_target, download=False)
+                if "entries" in info:
+                    entries = [e for e in (info["entries"] or []) if e]
+                    if not entries:
+                        raise Exception("No matching media found")
+                    info = entries[0]
+                _set_cached_info(extract_target, info)
+                if extract_target == target_url:
+                    _set_cached_info(url, info)
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"Cannot resolve playback sources: {_clean_error_message(str(e), target_url)}")
+
+    formats = info.get("formats") or []
+    dur_sec = int(info.get("duration") or 0)
+    fallback_q = f"/stream.mp4?url={urllib.parse.quote(target_url, safe='')}&format={urllib.parse.quote(fmt_lower, safe='')}&online=true"
+    if audio_lang:
+        fallback_q += f"&audio_lang={urllib.parse.quote(audio_lang, safe='')}"
+
+    # Pure audio stream mode
+    if fmt_lower in ("mp3", "audio", "m4a", "wav", "320k", "256k", "192k", "128k"):
+        pure_a = [f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none" and f.get("url")]
+        a_list = sorted(pure_a or [f for f in formats if f.get("acodec") != "none" and f.get("url")], key=lambda x: (1 if _is_direct_http_fmt(x) else 0, x.get("abr") or x.get("tbr") or 0), reverse=True)
+        chosen_a = None
+        if audio_lang:
+            al_c = audio_lang.lower().strip()
+            chosen_a = next((f for f in a_list if al_c == (f.get("language") or "").lower() or al_c in (f.get("format_note") or "").lower()), None)
+        chosen_a = chosen_a or (a_list[0] if a_list else None)
+        if chosen_a and _is_direct_http_fmt(chosen_a):
+            a_ext = (chosen_a.get("ext") or "m4a").lower()
+            a_mime = "audio/webm" if a_ext == "webm" else "audio/mp4"
+            a_tok = _register_stream_token(chosen_a, a_mime)
+            return {
+                "mode": "progressive",
+                "video_url": f"/proxy-track/{a_tok}",
+                "audio_url": "",
+                "video_mime": a_mime,
+                "audio_mime": "",
+                "video_height": 0,
+                "video_codec": chosen_a.get("acodec") or "",
+                "duration_sec": dur_sec,
+                "fallback_url": fallback_q.replace("/stream.mp4?", "/stream.mp3?"),
+            }
+        return {
+            "mode": "progressive",
+            "video_url": fallback_q.replace("/stream.mp4?", "/stream.mp3?"),
+            "audio_url": "",
+            "video_mime": "audio/mpeg",
+            "audio_mime": "",
+            "video_height": 0,
+            "video_codec": "mp3",
+            "duration_sec": dur_sec,
+            "fallback_url": fallback_q.replace("/stream.mp4?", "/stream.mp3?"),
+        }
+
+    is_youtube = "youtube.com" in t_lower or "youtu.be" in t_lower
+    chosen_prog, chosen_v, chosen_a, _ = _select_playback_streams(
+        formats=formats,
+        fmt_lower=fmt_lower,
+        audio_lang=audio_lang,
+        is_youtube=is_youtube,
+        is_online_play=True,
+        allow_ffmpeg=True,
+    )
+
+    if chosen_v and chosen_a and _is_direct_http_fmt(chosen_v) and _is_direct_http_fmt(chosen_a):
+        v_ext = (chosen_v.get("ext") or "mp4").lower()
+        v_mime = "video/webm" if v_ext == "webm" else "video/mp4"
+        a_ext = (chosen_a.get("ext") or "m4a").lower()
+        a_mime = "audio/webm" if a_ext == "webm" else "audio/mp4"
+        v_tok = _register_stream_token(chosen_v, v_mime)
+        a_tok = _register_stream_token(chosen_a, a_mime)
+        return {
+            "mode": "merging",
+            "video_url": f"/proxy-track/{v_tok}",
+            "audio_url": f"/proxy-track/{a_tok}",
+            "video_mime": v_mime,
+            "audio_mime": a_mime,
+            "video_height": int(chosen_v.get("height") or 0),
+            "video_codec": chosen_v.get("vcodec") or "",
+            "duration_sec": dur_sec,
+            "fallback_url": fallback_q,
+        }
+
+    if chosen_prog and _is_direct_http_fmt(chosen_prog):
+        p_ext = (chosen_prog.get("ext") or "mp4").lower()
+        p_mime = "video/webm" if p_ext == "webm" else "video/mp4"
+        p_tok = _register_stream_token(chosen_prog, p_mime)
+        return {
+            "mode": "progressive",
+            "video_url": f"/proxy-track/{p_tok}",
+            "audio_url": "",
+            "video_mime": p_mime,
+            "audio_mime": "",
+            "video_height": int(chosen_prog.get("height") or 0),
+            "video_codec": chosen_prog.get("vcodec") or "",
+            "duration_sec": dur_sec,
+            "fallback_url": fallback_q,
+        }
+
+    return {
+        "mode": "progressive",
+        "video_url": fallback_q,
+        "audio_url": "",
+        "video_mime": "video/mp4",
+        "audio_mime": "",
+        "video_height": int((chosen_v or chosen_prog or {}).get("height") or 0),
+        "video_codec": (chosen_v or chosen_prog or {}).get("vcodec") or "",
+        "duration_sec": dur_sec,
+        "fallback_url": fallback_q,
+    }
+
+
+@app.api_route("/proxy-track/{token}", methods=["GET", "HEAD"])
+def proxy_track(token: str, request: Request):
+    """High-speed pooled HTTP 206 Byte-Range pass-through without ffmpeg transcoding or buffering delay."""
+    with _STREAM_TOKEN_LOCK:
+        entry = _STREAM_TOKENS.get(token)
+        if not entry or (time.time() - entry["created_at"] > _STREAM_TOKEN_TTL):
+            _STREAM_TOKENS.pop(token, None)
+            entry = None
+    if not entry:
+        raise HTTPException(status_code=404, detail="Stream token expired")
+
+    req_hdrs = dict(entry["headers"])
+    req_hdrs["Accept-Encoding"] = "identity"
+    range_h = request.headers.get("range")
+    if range_h:
+        req_hdrs["Range"] = range_h
+
+    is_head = request.method == "HEAD"
+    try:
+        if is_head and not range_h:
+            up = _UPSTREAM_SESSION.head(entry["url"], allow_redirects=True, timeout=10, headers=req_hdrs)
+            if up.status_code == 405 or up.status_code >= 400:
+                up.close()
+                up = _UPSTREAM_SESSION.get(entry["url"], stream=True, timeout=(10, 30), headers=req_hdrs)
+        else:
+            up = _UPSTREAM_SESSION.get(entry["url"], stream=True, timeout=(10, 30), headers=req_hdrs)
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"Track upstream failed: {str(e)[:100]}")
+
+    if up.status_code >= 400:
+        st = up.status_code
+        up.close()
+        raise HTTPException(status_code=502, detail=f"Track upstream HTTP {st}")
+
+    out_hdrs = {
+        "Accept-Ranges": up.headers.get("Accept-Ranges", "bytes"),
+        "Cache-Control": "no-store",
+    }
+    if up.headers.get("Content-Length"):
+        out_hdrs["Content-Length"] = up.headers["Content-Length"]
+    if up.headers.get("Content-Range"):
+        out_hdrs["Content-Range"] = up.headers["Content-Range"]
+
+    ct = up.headers.get("Content-Type", entry["mime"]).split(";")[0]
+    if is_head:
+        st = up.status_code
+        up.close()
+        return Response(status_code=st, media_type=ct, headers=out_hdrs)
+
+    def iter_track_bytes():
+        try:
+            for chunk in up.iter_content(chunk_size=524288):
+                if chunk:
+                    yield chunk
+        finally:
+            up.close()
+
+    return StreamingResponse(iter_track_bytes(), status_code=up.status_code, media_type=ct, headers=out_hdrs)
+
+
 @app.api_route("/stream", methods=["GET", "HEAD"])
 @app.api_route("/stream.mp4", methods=["GET", "HEAD"])
 @app.api_route("/stream.mp3", methods=["GET", "HEAD"])
@@ -3700,99 +4077,15 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
 
         return StreamingResponse(iter_raw_audio(), status_code=r_up.status_code, media_type=raw_ct, headers=up_hdrs)
 
-    # 2. Video stream requested
-    def _v_score(f):
-        h = f.get("height") or 0
-        vcodec = (f.get("vcodec") or "").lower()
-        is_avc = 1 if ("avc" in vcodec or "h264" in vcodec) else 0
-        tbr = f.get("tbr") or 0
-        return (h, is_avc, tbr)
-
-    video_fmts = sorted([f for f in formats if f.get("vcodec") != "none" and f.get("url")], key=_v_score)
-    audio_fmts = sorted([f for f in formats if f.get("acodec") != "none" and f.get("vcodec") == "none" and f.get("url")], key=lambda x: (x.get("abr") or x.get("tbr") or 0))
-    if not audio_fmts:
-        audio_fmts = sorted([f for f in formats if f.get("acodec") != "none" and f.get("url")], key=lambda x: (x.get("abr") or x.get("tbr") or 0))
-    prog = sorted([f for f in formats if f.get("vcodec") != "none" and f.get("acodec") != "none" and f.get("url")], key=lambda x: (x.get("height") or 0, x.get("tbr") or 0))
-
-    max_dash_h = (video_fmts[-1].get("height") or 0) if video_fmts else 0
-    max_prog_h = (prog[-1].get("height") or 0) if prog else 0
-
-    chosen_prog_fmt = None
-    if prog:
-        if fmt_lower in ("720p", "720"):
-            m = [f for f in prog if (f.get("height") or 0) == 720]
-            if m:
-                chosen_prog_fmt = m[-1]
-        elif fmt_lower in ("480p", "480"):
-            m = [f for f in prog if (f.get("height") or 0) == 480]
-            if m:
-                chosen_prog_fmt = m[-1]
-        elif fmt_lower in ("360p", "360"):
-            m = [f for f in prog if (f.get("height") or 0) == 360]
-            if m:
-                chosen_prog_fmt = m[-1]
-        elif fmt_lower in ("240p", "240"):
-            m = [f for f in prog if (f.get("height") or 0) <= 240]
-            if m:
-                chosen_prog_fmt = m[-1]
-        elif fmt_lower in ("144p", "144"):
-            m = [f for f in prog if (f.get("height") or 0) <= 144]
-            if m:
-                chosen_prog_fmt = m[-1]
-        elif fmt_lower in ("stream", "auto", "default"):
-            chosen_prog_fmt = prog[-1]
-
-    is_online_play = bool(request and request.query_params.get("online") == "true")
-    is_youtube = "youtube.com" in t_lower or "youtu.be" in t_lower
-    is_best_req = fmt_lower in ("best", "stream", "auto", "default", "")
-    if not is_youtube and prog and is_best_req and not (max_dash_h > max_prog_h):
-        chosen_prog_fmt = prog[-1]
-    elif is_online_play and prog and is_best_req:
-        chosen_prog_fmt = prog[-1]
-    elif is_best_req and prog and max_prog_h >= max_dash_h:
-        chosen_prog_fmt = prog[-1]
-
-    chosen_a_fmt = None
-    if audio_lang:
-        al_clean = audio_lang.lower().strip()
-        for f in audio_fmts:
-            if al_clean == (f.get("language") or "").lower() or al_clean in (f.get("format_note") or "").lower():
-                chosen_a_fmt = f
-                break
-    if not chosen_a_fmt:
-        orig_audio = [f for f in audio_fmts if "original" in (f.get("format_note") or "").lower()]
-        pool_a = orig_audio or audio_fmts
-        m4a_audio = [f for f in pool_a if "mp4a" in (f.get("acodec") or "") or f.get("ext") == "m4a"]
-        chosen_a_fmt = m4a_audio[-1] if m4a_audio else (pool_a[-1] if pool_a else None)
-
-    use_ffmpeg_mux = False
-    chosen_v_fmt = None
-    if video_fmts and chosen_a_fmt and _FFMPEG_PATH and not chosen_prog_fmt:
-        use_ffmpeg_mux = True
-        cap_map = {
-            "8k": 4320, "4320p": 4320, "4320": 4320,
-            "4k": 2160, "2160p": 2160, "2160": 2160,
-            "2k": 1440, "1440p": 1440, "1440": 1440,
-            "1080p": 1080, "1080": 1080,
-            "720p": 720, "720": 720,
-            "480p": 480, "480": 480,
-            "360p": 360, "360": 360,
-            "240p": 240, "240": 240,
-            "144p": 144, "144": 144,
-        }
-        if fmt_lower in cap_map:
-            cap_h = cap_map[fmt_lower]
-            matches = [f for f in video_fmts if (f.get("height") or 0) <= cap_h]
-            chosen_v_fmt = matches[-1] if matches else video_fmts[0]
-        else:
-            chosen_v_fmt = video_fmts[-1]
-
-    if not use_ffmpeg_mux and not chosen_prog_fmt:
-        if prog:
-            chosen_prog_fmt = prog[-1]
-        elif video_fmts:
-            chosen_v_fmt = video_fmts[-1]
-            use_ffmpeg_mux = bool(_FFMPEG_PATH and chosen_a_fmt)
+    # 2. Video stream helpers & direct HTTP 206 track proxy (for ExoPlayer MergingMediaSource)
+    chosen_prog_fmt, chosen_v_fmt, chosen_a_fmt, use_ffmpeg_mux = _select_playback_streams(
+        formats=formats,
+        fmt_lower=fmt_lower,
+        audio_lang=audio_lang,
+        is_youtube=("youtube.com" in t_lower or "youtu.be" in t_lower),
+        is_online_play=bool(request and request.query_params.get("online") == "true"),
+        allow_ffmpeg=bool(_FFMPEG_PATH),
+    )
 
     dur_sec = info.get("duration") or 0
     best_a_size = (chosen_a_fmt.get("filesize") or chosen_a_fmt.get("filesize_approx") or (int(128000 * dur_sec / 8) if dur_sec else 0)) if chosen_a_fmt else 0
@@ -3829,8 +4122,8 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
             cmd = [
                 _FFMPEG_PATH, "-y", "-loglevel", "error", "-rw_timeout", "15000000",
                 "-probesize", "131072", "-analyzeduration", "400000",
-                "-fflags", "+nobuffer+genpts+discardcorrupt", "-avoid_negative_ts", "make_zero",
-                "-flush_packets", "1", "-max_interleave_delta", "100000",
+                "-fflags", "+genpts+discardcorrupt", "-avoid_negative_ts", "make_zero",
+                "-flush_packets", "1", "-max_interleave_delta", "200000",
                 "-reconnect", "1", "-reconnect_at_eof", "1", "-reconnect_streamed", "1", "-reconnect_delay_max", "5",
                 "-headers", _format_ffmpeg_headers(chosen_v_fmt.get("http_headers")),
             ] + v_input_args + [
@@ -3850,7 +4143,7 @@ def stream_media(url: str, format: Optional[str] = None, start_time: Optional[st
             fd = proc.stdout.fileno()
             try:
                 while True:
-                    data = os.read(fd, 16384)
+                    data = os.read(fd, 131072)
                     if not data:
                         break
                     yield data

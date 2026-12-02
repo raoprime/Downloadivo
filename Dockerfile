@@ -26,7 +26,7 @@ COPY requirements.txt /app/
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy source code, web UI, and slim assets
-COPY main.py index.html onboarding.html Downloadivo_v6.1.1.apk /app/
+COPY main.py index.html onboarding.html Downloadivo_v6.2.0.apk /app/
 COPY assets /app/assets
 
 # Create download cache directory
