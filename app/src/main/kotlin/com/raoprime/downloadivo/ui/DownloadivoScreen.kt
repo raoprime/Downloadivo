@@ -192,10 +192,10 @@ fun DownloadivoScreen(
         if (lastSeenVersion < BuildConfig.VERSION_CODE) {
             val savedNotes = prefs.getString("pending_update_changelog_${BuildConfig.VERSION_CODE}", "")?.trim().orEmpty()
             whatsNewNotes = savedNotes.ifBlank {
-                "- Strictly monotonic download progress (eliminates 60% -> 20% drops)\n" +
-                    "- Smooth EWMA speed & steady realistic ETA timer (no wild jumps)\n" +
-                    "- Fixed Library thumbnails to show exact cover art with smart video frame fallback\n" +
-                    "- Faster m4a + faststart MP4 server merge pipeline"
+                "- Multi-mirror in-app APK updater (auto-fallback if quick tunnel rotates)\n" +
+                    "- Forced fresh tunnel discovery & newest-version selection across endpoints\n" +
+                    "- 16x Turbo monotonic downloads with steady EWMA ETA & faststart MP4\n" +
+                    "- Fixed Library cover thumbnails with smart local video frame fallback"
             }
             showWhatsNewDialog = true
         }

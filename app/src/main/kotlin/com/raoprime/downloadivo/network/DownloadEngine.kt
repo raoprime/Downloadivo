@@ -1100,14 +1100,15 @@ object DownloadEngine {
 
     suspend fun checkAppUpdate(): AppUpdateInfo? = withContext(Dispatchers.IO) {
         try {
-            syncLatestTunnelUrl()
+            syncLatestTunnelUrl(force = true)
         } catch (_: Exception) {}
         val candidates = getCandidateBaseUrls()
+        var bestUpdate: AppUpdateInfo? = null
         for (candidate in candidates) {
             try {
                 val req = Request.Builder()
                     .url("$candidate/version")
-                    .header("User-Agent", "Downloadivo-Android/6.0.0")
+                    .header("User-Agent", "Downloadivo-Android/${BuildConfig.VERSION_NAME}")
                     .get()
                     .build()
                 val resp = apiClient.newCall(req).execute()
@@ -1116,20 +1117,23 @@ object DownloadEngine {
                     resp.close()
                     if (!body.isNullOrBlank()) {
                         val json = org.json.JSONObject(body)
-                        return@withContext AppUpdateInfo(
+                        val info = AppUpdateInfo(
                             versionCode = json.optInt("version_code", 0),
                             versionName = json.optString("version_name", "6.0.0"),
                             apkUrl = json.optString("apk_url", ""),
                             changelog = json.optString("changelog", "Performance improvements & bug fixes"),
                             forceUpdate = json.optBoolean("force_update", false)
                         )
+                        if (bestUpdate == null || info.versionCode > bestUpdate.versionCode) {
+                            bestUpdate = info
+                        }
                     }
                 } else {
                     resp.close()
                 }
             } catch (_: Exception) {}
         }
-        null
+        bestUpdate
     }
 
     private fun formatSpeed(bytesPerSec: Double): String {

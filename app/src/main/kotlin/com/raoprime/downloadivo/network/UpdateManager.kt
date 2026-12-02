@@ -96,78 +96,88 @@ object UpdateManager {
         context: Context,
         updateInfo: AppUpdateInfo
     ): File? = withContext(Dispatchers.IO) {
-        try {
-            var downloadUrl = updateInfo.apkUrl.trim()
-            if (downloadUrl.isBlank() || !downloadUrl.startsWith("http")) {
-                downloadUrl = "${DownloadEngine.activeBaseUrl}/downloadivo.apk"
-            }
+        val ver = updateInfo.versionName.trim()
+        val candidateUrls = listOfNotNull(
+            updateInfo.apkUrl.trim().takeIf { it.startsWith("http") },
+            DownloadEngine.activeBaseUrl.trim().trimEnd('/').takeIf { it.startsWith("http") }?.let { "$it/Downloadivo_v$ver.apk" },
+            "${DownloadEngine.DEFAULT_CLOUD_URL}/Downloadivo_v$ver.apk",
+            "${DownloadEngine.DEFAULT_CLOUD_URL}/downloadivo.apk"
+        ).distinct()
 
-            val request = Request.Builder()
-                .url(downloadUrl)
-                .header("User-Agent", "Downloadivo-Updater/${BuildConfig.VERSION_NAME}")
-                .get()
-                .build()
+        var lastErr = "Failed to reach update servers"
+        for (downloadUrl in candidateUrls) {
+            try {
+                val request = Request.Builder()
+                    .url(downloadUrl)
+                    .header("User-Agent", "Downloadivo-Updater/${BuildConfig.VERSION_NAME}")
+                    .get()
+                    .build()
 
-            val response = downloadClient.newCall(request).execute()
-            if (!response.isSuccessful) {
-                _updateState.value = UpdateState.Error("HTTP error: ${response.code}")
-                response.close()
-                return@withContext null
-            }
-
-            val body = response.body
-            if (body == null) {
-                _updateState.value = UpdateState.Error("Empty download response from server")
-                response.close()
-                return@withContext null
-            }
-
-            val totalBytes = body.contentLength().coerceAtLeast(1L)
-            val updateDir = File(context.cacheDir, "updates")
-            if (!updateDir.exists()) updateDir.mkdirs()
-
-            val apkFile = File(updateDir, "downloadivo_v${updateInfo.versionName}.apk")
-            if (apkFile.exists()) apkFile.delete()
-
-            var downloadedBytes = 0L
-            response.use { resp ->
-                val respBody = resp.body ?: run {
-                    _updateState.value = UpdateState.Error("Empty download response from server")
-                    return@withContext null
+                val response = downloadClient.newCall(request).execute()
+                if (!response.isSuccessful) {
+                    lastErr = "HTTP error: ${response.code}"
+                    response.close()
+                    continue
                 }
-                respBody.byteStream().use { inputStream ->
-                    FileOutputStream(apkFile).use { outputStream ->
-                        val buffer = ByteArray(64 * 1024)
-                        var read: Int
-                        while (inputStream.read(buffer).also { read = it } != -1) {
-                            outputStream.write(buffer, 0, read)
-                            downloadedBytes += read
-                            val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
-                            _updateState.value = UpdateState.Downloading(progress, downloadedBytes, totalBytes)
+
+                val body = response.body
+                if (body == null) {
+                    lastErr = "Empty download response from server"
+                    response.close()
+                    continue
+                }
+
+                val totalBytes = body.contentLength().coerceAtLeast(1L)
+                val updateDir = File(context.cacheDir, "updates")
+                if (!updateDir.exists()) updateDir.mkdirs()
+
+                val apkFile = File(updateDir, "downloadivo_v${updateInfo.versionName}.apk")
+                if (apkFile.exists()) apkFile.delete()
+
+                var downloadedBytes = 0L
+                response.use { resp ->
+                    val respBody = resp.body ?: throw Exception("Empty response body")
+                    respBody.byteStream().use { inputStream ->
+                        FileOutputStream(apkFile).use { outputStream ->
+                            val buffer = ByteArray(64 * 1024)
+                            var read: Int
+                            while (inputStream.read(buffer).also { read = it } != -1) {
+                                outputStream.write(buffer, 0, read)
+                                downloadedBytes += read
+                                val progress = (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
+                                _updateState.value = UpdateState.Downloading(progress, downloadedBytes, totalBytes)
+                            }
+                            outputStream.flush()
                         }
-                        outputStream.flush()
                     }
                 }
-            }
 
-            // Also mirror a copy in public Downloads directory so user always has the APK
-            try {
-                val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
-                if (publicDownloads != null && (publicDownloads.exists() || publicDownloads.mkdirs())) {
-                    val publicApk = File(publicDownloads, "Downloadivo-v${updateInfo.versionName}.apk")
-                    apkFile.copyTo(publicApk, overwrite = true)
-                    Log.i("UpdateManager", "Mirrored APK to ${publicApk.absolutePath}")
+                if (apkFile.length() < 1_000_000L) {
+                    lastErr = "Incomplete APK received"
+                    apkFile.delete()
+                    continue
                 }
-            } catch (e: Exception) {
-                Log.w("UpdateManager", "Could not mirror APK to Downloads: ${e.message}")
-            }
 
-            _updateState.value = UpdateState.ReadyToInstall(apkFile, updateInfo)
-            apkFile
-        } catch (e: Exception) {
-            _updateState.value = UpdateState.Error("Download failed: ${e.message}")
-            null
+                // Also mirror a copy in public Downloads directory so user always has the APK
+                try {
+                    val publicDownloads = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (publicDownloads != null && (publicDownloads.exists() || publicDownloads.mkdirs())) {
+                        val publicApk = File(publicDownloads, "Downloadivo-v${updateInfo.versionName}.apk")
+                        apkFile.copyTo(publicApk, overwrite = true)
+                        Log.i("UpdateManager", "Mirrored APK to ${publicApk.absolutePath}")
+                    }
+                } catch (e: Exception) {
+                    Log.w("UpdateManager", "Could not mirror APK to Downloads: ${e.message}")
+                }
+
+                _updateState.value = UpdateState.ReadyToInstall(apkFile, updateInfo)
+                return@withContext apkFile
+            } catch (e: Exception) {
+                lastErr = e.message ?: "Download failed"
+            }
         }
+        _updateState.value = UpdateState.Error("Download failed: $lastErr")
+        null
     }
 
     fun promptInstall(context: Context, apkFile: File): Boolean {
