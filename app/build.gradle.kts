@@ -20,8 +20,8 @@ android {
     applicationId = "com.raoprime.downloadivo"
     minSdk = 26
     targetSdk = 36
-    versionCode = 621
-    versionName = "6.2.1"
+    versionCode = 630
+    versionName = "6.3.0"
   }
 
   signingConfigs {
@@ -106,6 +106,7 @@ dependencies {
   implementation(libs.coil.compose)
   implementation(libs.coil.video)
   implementation(libs.media3.exoplayer)
+  implementation(libs.media3.exoplayer.hls)
   implementation(libs.media3.ui)
   // Tooling
   debugImplementation(libs.androidx.compose.ui.tooling)
