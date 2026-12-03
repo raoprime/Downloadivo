@@ -1,10 +1,10 @@
 ﻿{
     "api_url":  "https://downloadivo.onrender.com",
-    "tunnel_url":  "https://waves-literacy-inserted-brussels.trycloudflare.com",
+    "tunnel_url":  "https://card-digit-carlo-describes.trycloudflare.com",
     "backup_urls":  [
                         "https://downloadivo.onrender.com",
-                        "https://waves-literacy-inserted-brussels.trycloudflare.com"
+                        "https://card-digit-carlo-describes.trycloudflare.com"
                     ],
     "version":  "6.2.0",
-    "updated_at":  "2026-12-02T17:00:00Z"
+    "updated_at":  "2026-12-03T20:30:00Z"
 }

@@ -28,6 +28,70 @@ def _get_public_tunnel() -> str:
 PUBLIC_TUNNEL = _get_public_tunnel()
 REPORT_FILE = BACKEND_DIR / "monitor_report.json"
 
+_ENDPOINT_FILE = BACKEND_DIR / "endpoint.json"
+_last_github_sync_ts = 0.0
+
+
+def _sync_tunnel_to_github(active_tunnel: str, force: bool = False) -> None:
+    """Ensures tunnel_url.txt and endpoint.json on GitHub match the live active Cloudflare tunnel."""
+    global _last_github_sync_ts
+    if not active_tunnel.startswith("https://") or "trycloudflare.com" not in active_tunnel:
+        return
+    now = time.time()
+    if not force and (now - _last_github_sync_ts) < 90:
+        return
+    try:
+        # Check live GitHub API (uncached) so rotated quick tunnels never stay stale
+        remote_url = ""
+        try:
+            req = urllib.request.Request(
+                "https://api.github.com/repos/raoprime/Downloadivo/contents/tunnel_url.txt",
+                headers={
+                    "Accept": "application/vnd.github.raw",
+                    "User-Agent": "Downloadivo-Monitor/6.2.0",
+                    "Cache-Control": "no-cache",
+                },
+            )
+            with urllib.request.urlopen(req, timeout=8) as r:
+                remote_url = r.read().decode("utf-8", errors="ignore").strip()
+        except Exception:
+            pass
+
+        ep_stale = False
+        if _ENDPOINT_FILE.exists():
+            try:
+                ep_data = json.loads(_ENDPOINT_FILE.read_text("utf-8"))
+                if ep_data.get("tunnel_url") != active_tunnel:
+                    ep_data["tunnel_url"] = active_tunnel
+                    ep_data["backup_urls"] = ["https://downloadivo.onrender.com", active_tunnel]
+                    ep_data["updated_at"] = datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ")
+                    _ENDPOINT_FILE.write_text(json.dumps(ep_data, indent=4), encoding="utf-8")
+                    ep_stale = True
+            except Exception:
+                pass
+
+        _tunnel_file.write_text(active_tunnel, encoding="utf-8")
+        st = subprocess.run(["git", "status", "--porcelain", "tunnel_url.txt", "endpoint.json"], cwd=str(BACKEND_DIR), capture_output=True, text=True)
+        needs_push = force or ep_stale or bool(st.stdout.strip()) or (remote_url and remote_url != active_tunnel)
+        if not needs_push:
+            _last_github_sync_ts = now
+            return
+
+        subprocess.run(["git", "add", "tunnel_url.txt", "endpoint.json"], cwd=str(BACKEND_DIR), capture_output=True)
+        subprocess.run(["git", "commit", "-m", "chore(tunnel): auto-heal active tunnel_url.txt"], cwd=str(BACKEND_DIR), capture_output=True)
+        push_res = subprocess.run(["git", "push", "origin", "main"], cwd=str(BACKEND_DIR), capture_output=True, text=True)
+        if push_res.returncode != 0:
+            subprocess.run(["git", "pull", "--rebase", "--autostash", "origin", "main"], cwd=str(BACKEND_DIR), capture_output=True)
+            push_res = subprocess.run(["git", "push", "origin", "main"], cwd=str(BACKEND_DIR), capture_output=True, text=True)
+        if push_res.returncode == 0:
+            _last_github_sync_ts = now
+            print(f"[TUNNEL] Synced active tunnel to GitHub: {active_tunnel}")
+        else:
+            print(f"[TUNNEL] GitHub push warning: {push_res.stderr[:160]}")
+    except Exception as e:
+        print(f"[TUNNEL] Sync error: {e}")
+
+
 def heal_tunnel_if_needed() -> str:
     """Restarts expired/offline cloudflared quick tunnel and syncs tunnel_url.txt to GitHub."""
     current_tunnel = _get_public_tunnel()
@@ -43,6 +107,7 @@ def heal_tunnel_if_needed() -> str:
 
     ok, _, _ = check_url(f"{current_tunnel}/health", timeout=6) if current_tunnel.startswith("https://") else (False, 0, "")
     if ok and not log_broken:
+        _sync_tunnel_to_github(current_tunnel, force=False)
         return current_tunnel
 
     cloudflared_exe = Path(r"C:\Program Files (x86)\cloudflared\cloudflared.exe")
@@ -69,11 +134,7 @@ def heal_tunnel_if_needed() -> str:
                 m = re.findall(r"https://[a-z0-9-]+\.trycloudflare\.com", txt)
                 if m:
                     new_url = m[-1]
-                    _tunnel_file.write_text(new_url, encoding="utf-8")
-                    subprocess.run(["git", "add", "tunnel_url.txt"], cwd=str(BACKEND_DIR), capture_output=True)
-                    subprocess.run(["git", "commit", "-m", "chore(tunnel): auto-heal active tunnel_url.txt"], cwd=str(BACKEND_DIR), capture_output=True)
-                    subprocess.run(["git", "push", "origin", "main"], cwd=str(BACKEND_DIR), capture_output=True)
-                    print(f"[TUNNEL] Recovered & synced: {new_url}")
+                    _sync_tunnel_to_github(new_url, force=True)
                     return new_url
     except Exception as e:
         print(f"[TUNNEL] Recovery failed: {e}")
