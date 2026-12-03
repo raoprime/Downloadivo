@@ -1,16 +1,16 @@
 {
-  "timestamp": "2026-12-04T02:41:06.132061",
+  "timestamp": "2026-12-04T02:57:19.483813",
   "interior": {
     "backend_port_8899": "HEALTHY",
     "in_app_version_api": "HEALTHY",
     "version_data": {
-      "version_code": 620,
-      "version_name": "6.2.0",
+      "version_code": 621,
+      "version_name": "6.2.1",
       "min_version_code": 10,
-      "apk_url": "https://card-digit-carlo-describes.trycloudflare.com/Downloadivo_v6.2.0.apk",
-      "changelog": "- YouTube-grade online playback via native ExoPlayer MergingMediaSource\n- True HTTP 206 Byte-Range track proxy (instant start, lag-free 4K, instant seek)\n- Hardware codec & direct HTTPS stream priority (H.264/VP9 over HLS)\n- 15s-50s adaptive playback buffer & zero-race quality/audio track switching",
+      "apk_url": "https://card-digit-carlo-describes.trycloudflare.com/Downloadivo_v6.2.1.apk",
+      "changelog": "- Direct-CDN 4K bypass (zero tunnel hop on same WiFi, instant 4K start)\n- Parallel 3-worker Byte-Range proxy prefetcher (4x faster cellular 4K)\n- Slow-network 1-tap 1080p switch pill + future-proof reboot auto-sync",
       "force_update": false,
-      "release_date": "2026-12-02"
+      "release_date": "2026-12-04"
     }
   },
   "exterior": {
@@ -21,51 +21,51 @@
   "speed_benchmark": {
     "concurrent_streams": 3,
     "individual_speeds_mb_s": [
-      1.24,
-      1.33,
-      1.2
+      1.31,
+      1.32,
+      1.26
     ],
-    "aggregate_throughput_mb_s": 3.77,
+    "aggregate_throughput_mb_s": 3.89,
     "status": "PASS"
   },
   "platform_support": {
     "YouTube_Video": {
       "status": "SUCCESS",
-      "latency_sec": 0.01,
+      "latency_sec": 0.0,
       "code": 200
     },
     "YouTube_Shorts": {
       "status": "SUCCESS",
-      "latency_sec": 0.02,
+      "latency_sec": 0.0,
       "code": 200
     },
     "TikTok": {
       "status": "FAILED",
-      "latency_sec": 0.81,
+      "latency_sec": 0.54,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "Twitter_X": {
       "status": "FAILED",
-      "latency_sec": 1.01,
+      "latency_sec": 1.13,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "Reddit": {
       "status": "FAILED",
-      "latency_sec": 1.13,
+      "latency_sec": 1.24,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "Vimeo": {
       "status": "FAILED",
-      "latency_sec": 0.8,
+      "latency_sec": 0.58,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "SoundCloud": {
       "status": "FAILED",
-      "latency_sec": 0.5,
+      "latency_sec": 0.78,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     }
