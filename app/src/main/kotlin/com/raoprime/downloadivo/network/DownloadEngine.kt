@@ -602,12 +602,25 @@ object DownloadEngine {
                                 u.startsWith("/") -> "$base$u"
                                 else -> "$base/$u"
                             }
+                            val hdrMap = mutableMapOf<String, String>()
+                            val hdrJson = j.optJSONObject("direct_headers")
+                            if (hdrJson != null) {
+                                val keys = hdrJson.keys()
+                                while (keys.hasNext()) {
+                                    val k = keys.next()
+                                    val v = hdrJson.optString(k, "")
+                                    if (k.isNotBlank() && v.isNotBlank()) hdrMap[k] = v
+                                }
+                            }
                             activeBaseUrl = base
                             directStreamBaseUrl = base
                             return@withContext com.raoprime.downloadivo.model.PlaybackSources(
                                 mode = j.optString("mode", "progressive"),
                                 videoUrl = absUrl(j.optString("video_url", "")),
                                 audioUrl = absUrl(j.optString("audio_url", "")),
+                                directVideoUrl = j.optString("direct_video_url", ""),
+                                directAudioUrl = j.optString("direct_audio_url", ""),
+                                directHeaders = hdrMap,
                                 videoMime = j.optString("video_mime", "video/mp4"),
                                 audioMime = j.optString("audio_mime", "audio/mp4"),
                                 videoHeight = j.optInt("video_height", 0),
@@ -621,6 +634,31 @@ object DownloadEngine {
             } catch (_: Exception) {}
         }
         null
+    }
+
+    private val probeClient = OkHttpClient.Builder()
+        .connectTimeout(900, TimeUnit.MILLISECONDS)
+        .readTimeout(900, TimeUnit.MILLISECONDS)
+        .followRedirects(true)
+        .build()
+
+    suspend fun probeDirectStreamReachable(
+        directUrl: String,
+        headers: Map<String, String> = emptyMap()
+    ): Boolean = withContext(Dispatchers.IO) {
+        if (!directUrl.startsWith("https://") && !directUrl.startsWith("http://")) return@withContext false
+        try {
+            val rb = Request.Builder()
+                .url(directUrl)
+                .header("Range", "bytes=0-1")
+                .header("Accept-Encoding", "identity")
+            headers.forEach { (k, v) -> rb.header(k, v) }
+            probeClient.newCall(rb.get().build()).execute().use { resp ->
+                resp.isSuccessful || resp.code == 206
+            }
+        } catch (_: Exception) {
+            false
+        }
     }
 
     fun parseDurationToMillis(durationStr: String?): Long {

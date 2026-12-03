@@ -798,7 +798,16 @@ fun BuiltInPlayerSheet(
                     }
                 }
 
-                // Buffering Spinner
+                // Buffering Spinner + 4K Slow-Network Quick Recovery Pill
+                var showSlow4kFallback by remember(mediaUri, currentQuality) { mutableStateOf(false) }
+                val isUltraHd = currentQuality.lowercase() in listOf("8k", "4320p", "4k", "2160p", "2k", "1440p")
+                LaunchedEffect(isBuffering, currentQuality, mediaUri) {
+                    showSlow4kFallback = false
+                    if (isBuffering && isUltraHd && !isAudio && onQualitySelected != null) {
+                        delay(6000)
+                        if (isBuffering) showSlow4kFallback = true
+                    }
+                }
                 if (isBuffering && playerError == null) {
                     Box(
                         modifier = Modifier
@@ -806,7 +815,34 @@ fun BuiltInPlayerSheet(
                             .background(Color.Black.copy(alpha = 0.45f)),
                         contentAlignment = Alignment.Center
                     ) {
-                        CircularProgressIndicator(color = TextCrisp, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
+                        Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                            CircularProgressIndicator(color = TextCrisp, strokeWidth = 3.dp, modifier = Modifier.size(42.dp))
+                            if (showSlow4kFallback) {
+                                val fallbackQ = availableQualities.firstOrNull { it.equals("1080p", true) }
+                                    ?: availableQualities.firstOrNull { it.equals("720p", true) }
+                                if (fallbackQ != null) {
+                                    Spacer(modifier = Modifier.height(12.dp))
+                                    Surface(
+                                        onClick = {
+                                            HapticUtil.mediumClick(context)
+                                            showSlow4kFallback = false
+                                            onQualitySelected?.invoke(fallbackQ)
+                                        },
+                                        shape = RoundedCornerShape(20.dp),
+                                        color = Color(0xE61E1E24),
+                                        border = androidx.compose.foundation.BorderStroke(1.dp, Color(0x55FFFFFF))
+                                    ) {
+                                        Text(
+                                            text = "Slow link? Switch to ${fallbackQ.uppercase()}",
+                                            color = Color.White,
+                                            fontSize = 12.sp,
+                                            fontWeight = FontWeight.SemiBold,
+                                            modifier = Modifier.padding(horizontal = 14.dp, vertical = 7.dp)
+                                        )
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 

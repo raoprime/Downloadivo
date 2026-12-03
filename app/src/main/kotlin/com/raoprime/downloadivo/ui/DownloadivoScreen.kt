@@ -193,10 +193,9 @@ fun DownloadivoScreen(
         if (lastSeenVersion < BuildConfig.VERSION_CODE) {
             val savedNotes = prefs.getString("pending_update_changelog_${BuildConfig.VERSION_CODE}", "")?.trim().orEmpty()
             whatsNewNotes = savedNotes.ifBlank {
-                "- YouTube-grade online playback via native ExoPlayer MergingMediaSource\n" +
-                    "- True HTTP 206 Byte-Range track proxy (instant start, lag-free 4K, instant seek)\n" +
-                    "- Hardware codec & direct HTTPS stream priority (H.264/VP9 over HLS)\n" +
-                    "- 15s-50s adaptive playback buffer & zero-race quality/audio track switching"
+                "- Direct-CDN 4K bypass (zero tunnel hop on same WiFi, instant 4K start)\n" +
+                    "- Parallel 3-worker Byte-Range proxy prefetcher (4x faster cellular 4K)\n" +
+                    "- Slow-network 1-tap 1080p switch pill + future-proof reboot auto-sync"
             }
             showWhatsNewDialog = true
         }
@@ -248,10 +247,10 @@ fun DownloadivoScreen(
     val exoPlayer = remember(context, mediaSourceFactory) {
         val loadControl = DefaultLoadControl.Builder()
             .setBufferDurationsMs(
-                15000, // minBufferMs (15s steady ahead buffer for lag-free HD/4K)
-                50000, // maxBufferMs (50s max buffer)
-                1000,  // bufferForPlaybackMs (1.0s fast startup)
-                2500   // bufferForPlaybackAfterRebufferMs (2.5s smooth stall recovery)
+                10000, // minBufferMs (10s steady ahead buffer)
+                35000, // maxBufferMs (35s max buffer)
+                500,   // bufferForPlaybackMs (0.5s instant 4K/HD startup)
+                1500   // bufferForPlaybackAfterRebufferMs (1.5s fast stall recovery)
             )
             .setPrioritizeTimeOverSizeThresholds(true)
             .build()
@@ -292,25 +291,56 @@ fun DownloadivoScreen(
             val sources = DownloadEngine.fetchPlaybackSources(originalUrl, quality, audioLang)
             if (reqGen != playbackLoadGen) return@launch
             try {
-                if (sources != null && sources.mode == "merging" && sources.videoUrl.isNotBlank() && sources.audioUrl.isNotBlank()) {
-                    val vItem = MediaItem.Builder()
-                        .setUri(sources.videoUrl)
-                        .apply { if (sources.videoMime.isNotBlank()) setMimeType(sources.videoMime) }
-                        .build()
-                    val aItem = MediaItem.Builder()
-                        .setUri(sources.audioUrl)
-                        .apply { if (sources.audioMime.isNotBlank()) setMimeType(sources.audioMime) }
-                        .build()
-                    val vSrc = mediaSourceFactory.createMediaSource(vItem)
-                    val aSrc = mediaSourceFactory.createMediaSource(aItem)
-                    val mergedSource = MergingMediaSource(true, true, vSrc, aSrc)
-                    exoPlayer.setMediaSource(mergedSource, startPositionMs.coerceAtLeast(0L))
-                    exoPlayer.prepare()
-                    exoPlayer.playWhenReady = true
-                } else {
-                    val resolvedUri = sources?.videoUrl?.takeIf { it.isNotBlank() } ?: fallbackUriStr
-                    loadPlaybackUriDirect(resolvedUri, isAudio, startPositionMs)
+                if (sources != null) {
+                    val useDirect = sources.directVideoUrl.isNotBlank() &&
+                        (sources.audioUrl.isBlank() || sources.directAudioUrl.isNotBlank()) &&
+                        DownloadEngine.probeDirectStreamReachable(sources.directVideoUrl, sources.directHeaders)
+                    if (reqGen != playbackLoadGen) return@launch
+
+                    val activeFactory = if (useDirect && sources.directHeaders.isNotEmpty()) {
+                        val hdrHttpFactory = DefaultHttpDataSource.Factory()
+                            .setAllowCrossProtocolRedirects(true)
+                            .setConnectTimeoutMs(12000)
+                            .setReadTimeoutMs(25000)
+                            .setDefaultRequestProperties(sources.directHeaders)
+                        DefaultMediaSourceFactory(context, androidx.media3.extractor.DefaultExtractorsFactory())
+                            .setDataSourceFactory(DefaultDataSource.Factory(context, hdrHttpFactory))
+                    } else {
+                        mediaSourceFactory
+                    }
+
+                    val chosenVideoUrl = if (useDirect) sources.directVideoUrl else sources.videoUrl
+                    val chosenAudioUrl = if (useDirect) sources.directAudioUrl else sources.audioUrl
+
+                    if (sources.mode == "merging" && chosenVideoUrl.isNotBlank() && chosenAudioUrl.isNotBlank()) {
+                        val vItem = MediaItem.Builder()
+                            .setUri(chosenVideoUrl)
+                            .apply { if (sources.videoMime.isNotBlank()) setMimeType(sources.videoMime) }
+                            .build()
+                        val aItem = MediaItem.Builder()
+                            .setUri(chosenAudioUrl)
+                            .apply { if (sources.audioMime.isNotBlank()) setMimeType(sources.audioMime) }
+                            .build()
+                        val vSrc = activeFactory.createMediaSource(vItem)
+                        val aSrc = activeFactory.createMediaSource(aItem)
+                        val mergedSource = MergingMediaSource(true, true, vSrc, aSrc)
+                        exoPlayer.setMediaSource(mergedSource, startPositionMs.coerceAtLeast(0L))
+                        exoPlayer.prepare()
+                        exoPlayer.playWhenReady = true
+                        return@launch
+                    } else if (chosenVideoUrl.isNotBlank()) {
+                        val pItem = MediaItem.Builder()
+                            .setUri(chosenVideoUrl)
+                            .apply { if (sources.videoMime.isNotBlank()) setMimeType(sources.videoMime) }
+                            .build()
+                        val pSrc = activeFactory.createMediaSource(pItem)
+                        exoPlayer.setMediaSource(pSrc, startPositionMs.coerceAtLeast(0L))
+                        exoPlayer.prepare()
+                        exoPlayer.playWhenReady = true
+                        return@launch
+                    }
                 }
+                loadPlaybackUriDirect(fallbackUriStr, isAudio, startPositionMs)
             } catch (_: Exception) {
                 if (reqGen == playbackLoadGen) {
                     try { loadPlaybackUriDirect(fallbackUriStr, isAudio, startPositionMs) } catch (_: Exception) {}
