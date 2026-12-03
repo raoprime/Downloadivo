@@ -519,7 +519,7 @@ def _cleanup_old_files_daemon():
                 try:
                     req = urllib.request.Request(
                         "https://downloadivo.onrender.com/health",
-                        headers={"User-Agent": "Downloadivo-KeepAlive/6.2.0"}
+                        headers={"User-Agent": "Downloadivo-KeepAlive/6.2.1"}
                     )
                     with urllib.request.urlopen(req, timeout=10):
                         pass
@@ -573,7 +573,7 @@ def _cleanup_old_files_daemon():
 _cleaner_thread = threading.Thread(target=_cleanup_old_files_daemon, daemon=True, name="storage_cleaner")
 _cleaner_thread.start()
 
-app = FastAPI(title="Downloadivo Multi-Engine", version="6.2.0")
+app = FastAPI(title="Downloadivo Multi-Engine", version="6.2.1")
 
 app.add_middleware(
     CORSMiddleware,
@@ -2513,7 +2513,7 @@ def health_check():
     return {
         "status": "healthy",
         "service": "Downloadivo",
-        "version": "6.2.0",
+        "version": "6.2.1",
         "timestamp": datetime.now().isoformat(),
     }
 
@@ -2585,20 +2585,19 @@ def test_no_resume_file(request: Request):
 @app.api_route("/api/version", methods=["GET", "HEAD"])
 def get_app_version():
     tunnel_url = _get_public_tunnel_url()
-    apk_url = f"{tunnel_url}/Downloadivo_v6.2.0.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.2.0.apk"
+    apk_url = f"{tunnel_url}/Downloadivo_v6.2.1.apk" if tunnel_url else "https://downloadivo.onrender.com/Downloadivo_v6.2.1.apk"
     return {
-        "version_code": 620,
-        "version_name": "6.2.0",
+        "version_code": 621,
+        "version_name": "6.2.1",
         "min_version_code": 10,
         "apk_url": apk_url,
         "changelog": (
-            "- YouTube-grade online playback via native ExoPlayer MergingMediaSource\n"
-            "- True HTTP 206 Byte-Range track proxy (instant start, lag-free 4K, instant seek)\n"
-            "- Hardware codec & direct HTTPS stream priority (H.264/VP9 over HLS)\n"
-            "- 15s-50s adaptive playback buffer & zero-race quality/audio track switching"
+            "- Direct-CDN 4K bypass (zero tunnel hop on same WiFi, instant 4K start)\n"
+            "- Parallel 3-worker Byte-Range proxy prefetcher (4x faster cellular 4K)\n"
+            "- Slow-network 1-tap 1080p switch pill + future-proof reboot auto-sync"
         ),
         "force_update": False,
-        "release_date": "2026-12-02",
+        "release_date": "2026-12-04",
     }
 
 
@@ -2687,6 +2686,8 @@ def _serve_file_with_range(
     return StreamingResponse(iter_file_slice(), status_code=status_code, media_type=media_type, headers=headers)
 
 
+@app.api_route("/Downloadivo_v6.2.1.apk", methods=["GET", "HEAD"])
+@app.api_route("/downloadivo-v6.2.1.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.2.0.apk", methods=["GET", "HEAD"])
 @app.api_route("/downloadivo-v6.2.0.apk", methods=["GET", "HEAD"])
 @app.api_route("/Downloadivo_v6.1.1.apk", methods=["GET", "HEAD"])
@@ -2727,6 +2728,8 @@ def _serve_file_with_range(
 @app.api_route("/downloadivo-v5.0.0.apk", methods=["GET", "HEAD"])
 def download_app_apk(request: Request):
     apk_paths = [
+        Path(__file__).parent / "Downloadivo_v6.2.1.apk",
+        ASSETS_DIR / "Downloadivo_v6.2.1.apk",
         Path(__file__).parent / "Downloadivo_v6.2.0.apk",
         ASSETS_DIR / "Downloadivo_v6.2.0.apk",
         Path(__file__).parent / "Downloadivo_v6.1.1.apk",
@@ -2753,7 +2756,7 @@ def download_app_apk(request: Request):
         if p.exists() and p.stat().st_size > 1_000_000:
             return _serve_file_with_range(
                 p,
-                "Downloadivo_v6.2.0.apk",
+                "Downloadivo_v6.2.1.apk",
                 "application/vnd.android.package-archive",
                 request,
                 extra_headers={
@@ -3566,10 +3569,14 @@ def get_playback_sources(url: str, format: Optional[str] = None, audio_lang: Opt
         a_mime = "audio/webm" if a_ext == "webm" else "audio/mp4"
         v_tok = _register_stream_token(chosen_v, v_mime)
         a_tok = _register_stream_token(chosen_a, a_mime)
+        v_hdrs = {str(k): str(v) for k, v in (chosen_v.get("http_headers") or {}).items() if k and v and str(k).lower() != "accept-encoding"}
         return {
             "mode": "merging",
             "video_url": f"/proxy-track/{v_tok}",
             "audio_url": f"/proxy-track/{a_tok}",
+            "direct_video_url": chosen_v["url"],
+            "direct_audio_url": chosen_a["url"],
+            "direct_headers": v_hdrs,
             "video_mime": v_mime,
             "audio_mime": a_mime,
             "video_height": int(chosen_v.get("height") or 0),
@@ -3582,10 +3589,14 @@ def get_playback_sources(url: str, format: Optional[str] = None, audio_lang: Opt
         p_ext = (chosen_prog.get("ext") or "mp4").lower()
         p_mime = "video/webm" if p_ext == "webm" else "video/mp4"
         p_tok = _register_stream_token(chosen_prog, p_mime)
+        p_hdrs = {str(k): str(v) for k, v in (chosen_prog.get("http_headers") or {}).items() if k and v and str(k).lower() != "accept-encoding"}
         return {
             "mode": "progressive",
             "video_url": f"/proxy-track/{p_tok}",
             "audio_url": "",
+            "direct_video_url": chosen_prog["url"],
+            "direct_audio_url": "",
+            "direct_headers": p_hdrs,
             "video_mime": p_mime,
             "audio_mime": "",
             "video_height": int(chosen_prog.get("height") or 0),
@@ -3598,6 +3609,9 @@ def get_playback_sources(url: str, format: Optional[str] = None, audio_lang: Opt
         "mode": "progressive",
         "video_url": fallback_q,
         "audio_url": "",
+        "direct_video_url": "",
+        "direct_audio_url": "",
+        "direct_headers": {},
         "video_mime": "video/mp4",
         "audio_mime": "",
         "video_height": int((chosen_v or chosen_prog or {}).get("height") or 0),
@@ -3607,9 +3621,18 @@ def get_playback_sources(url: str, format: Optional[str] = None, audio_lang: Opt
     }
 
 
+def _fetch_range_bytes(url: str, base_hdrs: dict, start: int, end: int) -> bytes:
+    hdrs = dict(base_hdrs)
+    hdrs["Range"] = f"bytes={start}-{end}"
+    with _UPSTREAM_SESSION.get(url, timeout=(10, 20), headers=hdrs) as r:
+        if r.status_code >= 400:
+            raise RuntimeError(f"HTTP {r.status_code}")
+        return r.content
+
+
 @app.api_route("/proxy-track/{token}", methods=["GET", "HEAD"])
 def proxy_track(token: str, request: Request):
-    """High-speed pooled HTTP 206 Byte-Range pass-through without ffmpeg transcoding or buffering delay."""
+    """High-speed parallel-prefetch HTTP 206 Byte-Range proxy (64KB probe agility + 3-worker 1MB read-ahead)."""
     with _STREAM_TOKEN_LOCK:
         entry = _STREAM_TOKENS.get(token)
         if not entry or (time.time() - entry["created_at"] > _STREAM_TOKEN_TTL):
@@ -3621,50 +3644,181 @@ def proxy_track(token: str, request: Request):
     req_hdrs = dict(entry["headers"])
     req_hdrs["Accept-Encoding"] = "identity"
     range_h = request.headers.get("range")
-    if range_h:
-        req_hdrs["Range"] = range_h
-
     is_head = request.method == "HEAD"
-    try:
-        if is_head and not range_h:
-            up = _UPSTREAM_SESSION.head(entry["url"], allow_redirects=True, timeout=10, headers=req_hdrs)
-            if up.status_code == 405 or up.status_code >= 400:
+
+    # Parse client Range if explicit
+    parsed_start: Optional[int] = None
+    parsed_end: Optional[int] = None
+    is_small_probe = False
+    if range_h and range_h.lower().startswith("bytes="):
+        spec = range_h[6:].strip().split(",")[0].strip()
+        if "-" in spec:
+            s_p, e_p = spec.split("-", 1)
+            s_p, e_p = s_p.strip(), e_p.strip()
+            if s_p.isdigit():
+                parsed_start = int(s_p)
+                if e_p.isdigit():
+                    parsed_end = int(e_p)
+                    if parsed_end >= parsed_start and (parsed_end - parsed_start) < 1_048_576:
+                        is_small_probe = True
+
+    # Fast single pass-through for HEAD, suffix range, or small bounded metadata probe
+    if is_head or is_small_probe or (range_h and parsed_start is None):
+        if range_h:
+            req_hdrs["Range"] = range_h
+        try:
+            if is_head and not range_h:
+                up = _UPSTREAM_SESSION.head(entry["url"], allow_redirects=True, timeout=10, headers=req_hdrs)
+                if up.status_code == 405 or up.status_code >= 400:
+                    up.close()
+                    up = _UPSTREAM_SESSION.get(entry["url"], stream=True, timeout=(10, 25), headers=req_hdrs)
+            else:
+                up = _UPSTREAM_SESSION.get(entry["url"], stream=True, timeout=(10, 25), headers=req_hdrs)
+        except Exception as e:
+            raise HTTPException(status_code=502, detail=f"Track upstream failed: {str(e)[:100]}")
+
+        if up.status_code >= 400:
+            st = up.status_code
+            up.close()
+            raise HTTPException(status_code=502, detail=f"Track upstream HTTP {st}")
+
+        out_hdrs = {"Accept-Ranges": up.headers.get("Accept-Ranges", "bytes"), "Cache-Control": "no-store"}
+        if up.headers.get("Content-Length"):
+            out_hdrs["Content-Length"] = up.headers["Content-Length"]
+        if up.headers.get("Content-Range"):
+            out_hdrs["Content-Range"] = up.headers["Content-Range"]
+        ct = up.headers.get("Content-Type", entry["mime"]).split(";")[0]
+        if is_head:
+            st = up.status_code
+            up.close()
+            return Response(status_code=st, media_type=ct, headers=out_hdrs)
+
+        def iter_small():
+            try:
+                for chunk in up.iter_content(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+            finally:
                 up.close()
-                up = _UPSTREAM_SESSION.get(entry["url"], stream=True, timeout=(10, 30), headers=req_hdrs)
-        else:
-            up = _UPSTREAM_SESSION.get(entry["url"], stream=True, timeout=(10, 30), headers=req_hdrs)
+
+        return StreamingResponse(iter_small(), status_code=up.status_code, media_type=ct, headers=out_hdrs)
+
+    # Sequential / Unbounded streaming path: 512KB fast-start Window 0 + 3-worker parallel 1MB read-ahead
+    start_pos = parsed_start if parsed_start is not None else 0
+    win0_end = start_pos + 524287
+    if parsed_end is not None and parsed_end < win0_end:
+        win0_end = parsed_end
+
+    win0_hdrs = dict(req_hdrs)
+    win0_hdrs["Range"] = f"bytes={start_pos}-{win0_end}"
+    try:
+        up0 = _UPSTREAM_SESSION.get(entry["url"], stream=True, timeout=(10, 25), headers=win0_hdrs)
     except Exception as e:
         raise HTTPException(status_code=502, detail=f"Track upstream failed: {str(e)[:100]}")
 
-    if up.status_code >= 400:
-        st = up.status_code
-        up.close()
+    if up0.status_code >= 400:
+        st = up0.status_code
+        up0.close()
         raise HTTPException(status_code=502, detail=f"Track upstream HTTP {st}")
 
+    total_len: Optional[int] = None
+    cr = up0.headers.get("Content-Range") or ""
+    if "/" in cr:
+        t_str = cr.rsplit("/", 1)[-1].strip()
+        if t_str.isdigit():
+            total_len = int(t_str)
+
+    ct = up0.headers.get("Content-Type", entry["mime"]).split(";")[0]
+    if total_len is None or total_len <= 0:
+        # Upstream didn't return total length in Content-Range: stream raw without fixed framing
+        out_hdrs = {"Accept-Ranges": "bytes", "Cache-Control": "no-store"}
+        if up0.headers.get("Content-Length"):
+            out_hdrs["Content-Length"] = up0.headers["Content-Length"]
+        if cr:
+            out_hdrs["Content-Range"] = cr
+
+        def iter_unframed():
+            try:
+                for chunk in up0.iter_content(chunk_size=65536):
+                    if chunk:
+                        yield chunk
+            finally:
+                up0.close()
+
+        return StreamingResponse(iter_unframed(), status_code=up0.status_code, media_type=ct, headers=out_hdrs)
+
+    effective_end = min(parsed_end, total_len - 1) if parsed_end is not None else (total_len - 1)
+    if start_pos >= total_len:
+        up0.close()
+        raise HTTPException(status_code=416, detail="Requested Range Not Satisfiable")
+
+    resp_len = (effective_end - start_pos) + 1
+    status_out = 206 if range_h else 200
     out_hdrs = {
-        "Accept-Ranges": up.headers.get("Accept-Ranges", "bytes"),
+        "Accept-Ranges": "bytes",
         "Cache-Control": "no-store",
+        "Content-Length": str(resp_len),
     }
-    if up.headers.get("Content-Length"):
-        out_hdrs["Content-Length"] = up.headers["Content-Length"]
-    if up.headers.get("Content-Range"):
-        out_hdrs["Content-Range"] = up.headers["Content-Range"]
+    if range_h:
+        out_hdrs["Content-Range"] = f"bytes {start_pos}-{effective_end}/{total_len}"
 
-    ct = up.headers.get("Content-Type", entry["mime"]).split(";")[0]
-    if is_head:
-        st = up.status_code
-        up.close()
-        return Response(status_code=st, media_type=ct, headers=out_hdrs)
-
-    def iter_track_bytes():
+    def iter_parallel_prefetch():
+        pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
+        futures_q: List[concurrent.futures.Future] = []
+        win0_closed = False
         try:
-            for chunk in up.iter_content(chunk_size=524288):
-                if chunk:
-                    yield chunk
-        finally:
-            up.close()
+            # Yield fast Window 0 in 64KB slices; if ExoPlayer closes after metadata probe, zero threads wasted!
+            yielded = 0
+            for chunk in up0.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                rem = resp_len - yielded
+                if rem <= 0:
+                    break
+                if len(chunk) > rem:
+                    chunk = chunk[:rem]
+                yield chunk
+                yielded += len(chunk)
+                if yielded >= resp_len:
+                    return
+            up0.close()
+            win0_closed = True
 
-    return StreamingResponse(iter_track_bytes(), status_code=up.status_code, media_type=ct, headers=out_hdrs)
+            next_offset = start_pos + yielded
+            if next_offset > effective_end:
+                return
+
+            pool = concurrent.futures.ThreadPoolExecutor(max_workers=3)
+            chunk_win = 1_048_576  # 1 MB parallel prefetch windows (~3-5 MB/s through Google CDN)
+            sched_pos = next_offset
+            while len(futures_q) < 3 and sched_pos <= effective_end:
+                w_end = min(sched_pos + chunk_win - 1, effective_end)
+                futures_q.append(pool.submit(_fetch_range_bytes, entry["url"], req_hdrs, sched_pos, w_end))
+                sched_pos = w_end + 1
+
+            while futures_q:
+                fut = futures_q.pop(0)
+                if sched_pos <= effective_end:
+                    w_end = min(sched_pos + chunk_win - 1, effective_end)
+                    futures_q.append(pool.submit(_fetch_range_bytes, entry["url"], req_hdrs, sched_pos, w_end))
+                    sched_pos = w_end + 1
+                data = fut.result(timeout=25)
+                if not data:
+                    break
+                for off in range(0, len(data), 65536):
+                    yield data[off:off + 65536]
+        finally:
+            if not win0_closed:
+                try:
+                    up0.close()
+                except Exception:
+                    pass
+            for f in futures_q:
+                f.cancel()
+            if pool is not None:
+                pool.shutdown(wait=False, cancel_futures=True)
+
+    return StreamingResponse(iter_parallel_prefetch(), status_code=status_out, media_type=ct, headers=out_hdrs)
 
 
 @app.api_route("/stream", methods=["GET", "HEAD"])

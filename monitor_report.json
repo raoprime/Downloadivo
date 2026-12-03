@@ -1,37 +1,37 @@
 {
-  "timestamp": "2026-12-02T22:27:48.154481",
+  "timestamp": "2026-12-04T02:41:06.132061",
   "interior": {
     "backend_port_8899": "HEALTHY",
     "in_app_version_api": "HEALTHY",
     "version_data": {
-      "version_code": 611,
-      "version_name": "6.1.1",
+      "version_code": 620,
+      "version_name": "6.2.0",
       "min_version_code": 10,
-      "apk_url": "https://waves-literacy-inserted-brussels.trycloudflare.com/Downloadivo_v6.1.1.apk",
-      "changelog": "- Production Release build signed with dedicated Downloadivo release key\n- Removed REQUEST_INSTALL_PACKAGES & auto clipboard reads for Play Protect safety\n- Trusted browser-delegated update download across live mirrors\n- 16x Turbo monotonic downloads with steady EWMA ETA & Library thumbnails",
+      "apk_url": "https://card-digit-carlo-describes.trycloudflare.com/Downloadivo_v6.2.0.apk",
+      "changelog": "- YouTube-grade online playback via native ExoPlayer MergingMediaSource\n- True HTTP 206 Byte-Range track proxy (instant start, lag-free 4K, instant seek)\n- Hardware codec & direct HTTPS stream priority (H.264/VP9 over HLS)\n- 15s-50s adaptive playback buffer & zero-race quality/audio track switching",
       "force_update": false,
       "release_date": "2026-12-02"
     }
   },
   "exterior": {
-    "public_tunnel_url": "https://waves-literacy-inserted-brussels.trycloudflare.com",
+    "public_tunnel_url": "https://card-digit-carlo-describes.trycloudflare.com",
     "tunnel_status": "ONLINE",
     "apk_serving_status": "AVAILABLE"
   },
   "speed_benchmark": {
     "concurrent_streams": 3,
     "individual_speeds_mb_s": [
-      0.03,
-      0.03,
-      0.03
+      1.24,
+      1.33,
+      1.2
     ],
-    "aggregate_throughput_mb_s": 0.09,
-    "status": "WARN"
+    "aggregate_throughput_mb_s": 3.77,
+    "status": "PASS"
   },
   "platform_support": {
     "YouTube_Video": {
       "status": "SUCCESS",
-      "latency_sec": 0.02,
+      "latency_sec": 0.01,
       "code": 200
     },
     "YouTube_Shorts": {
@@ -41,31 +41,31 @@
     },
     "TikTok": {
       "status": "FAILED",
-      "latency_sec": 0.86,
+      "latency_sec": 0.81,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "Twitter_X": {
       "status": "FAILED",
-      "latency_sec": 1.7,
+      "latency_sec": 1.01,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "Reddit": {
       "status": "FAILED",
-      "latency_sec": 1.82,
+      "latency_sec": 1.13,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "Vimeo": {
       "status": "FAILED",
-      "latency_sec": 1.66,
+      "latency_sec": 0.8,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     },
     "SoundCloud": {
       "status": "FAILED",
-      "latency_sec": 3.54,
+      "latency_sec": 0.5,
       "code": 400,
       "error": "HTTP Error 400: Bad Request"
     }

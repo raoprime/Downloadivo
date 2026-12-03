@@ -1,5 +1,5 @@
 ' Downloadivo Silent 24/7 Background Service Launcher
-' Runs both Python Server and Cloudflare Tunnel invisibly without console windows
+' Runs Python Server, Cloudflare Tunnel, and Self-Healing Monitor invisibly without console windows
 
 Set WshShell = CreateObject("WScript.Shell")
 Set Env = WshShell.Environment("Process")
@@ -21,3 +21,7 @@ WScript.Sleep 2000
 
 ' 4. Start Cloudflare Live Tunnel in Background (Hidden) with clean log file
 WshShell.Run "cmd /c cd /d C:\Users\DELL\.gemini\antigravity\scratch\FastDownloader && cloudflared tunnel --url http://localhost:8899 --logfile cloudflared.log --no-autoupdate", 0, False
+
+' 5. Wait 6 seconds and launch Watchdog (syncs new tunnel URL + endpoint.json to GitHub automatically)
+WScript.Sleep 6000
+WshShell.Run "cmd /c cd /d C:\Users\DELL\.gemini\antigravity\scratch\FastDownloader && C:\Users\DELL\AppData\Local\Python\pythoncore-3.14-64\python.exe -u auto_monitor_pipeline.py", 0, False

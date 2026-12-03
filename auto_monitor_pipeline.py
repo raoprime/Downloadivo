@@ -229,7 +229,7 @@ def single_monitoring_cycle() -> dict:
     
     # 2. Exterior: Public Cloudflare Tunnel Health
     tunnel_ok, tunnel_code, _ = check_url(f"{PUBLIC_TUNNEL}/health", timeout=10)
-    tunnel_apk_ok, _, _ = check_url(f"{PUBLIC_TUNNEL}/Downloadivo_v6.2.0.apk", timeout=10)
+    tunnel_apk_ok, _, _ = check_url(f"{PUBLIC_TUNNEL}/Downloadivo_v6.2.1.apk", timeout=10)
 
     # 3. Concurrent Multi-Stream Speed Benchmark
     benchmark = run_concurrent_benchmark(num_concurrent=3)
@@ -276,6 +276,15 @@ def monitor_loop():
 
 if __name__ == "__main__":
     import urllib.parse
+    if os.name == "nt":
+        try:
+            import ctypes
+            _mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "Global\\DownloadivoAutoMonitorPipelineMutex")
+            if ctypes.windll.kernel32.GetLastError() == 183 and not (len(sys.argv) > 1 and sys.argv[1] == "--once"):
+                print("[MONITOR] Another monitor instance is already active; exiting duplicate.")
+                sys.exit(0)
+        except Exception:
+            pass
     print("=== Starting Downloadivo Continuous Watchdog Engine ===")
     if len(sys.argv) > 1 and sys.argv[1] == "--once":
         rep = single_monitoring_cycle()
